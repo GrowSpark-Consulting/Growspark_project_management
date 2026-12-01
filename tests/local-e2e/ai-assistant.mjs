@@ -53,6 +53,10 @@ const fake = http.createServer((req, res) => {
       if (toolMsgs.length === 0) return toolCall('tasks', { filter: 'drop table tasks; --' });
       return final({ analysis: ['Done.'], recommendations: [] });
     }
+    if (scenario === 'teamsum') {
+      if (toolMsgs.length === 0) return toolCall('manager_summary', {});
+      return final({ analysis: ['The team has overdue work.'], recommendations: ['Review the people who need attention.'] });
+    }
     if (scenario === 'followup') {
       const sys = msgs[0]?.content || '';
       const id = (sys.match(/project "[^"]+" id=([0-9a-f-]{36})/) || [])[1];
@@ -162,16 +166,48 @@ async function main() {
     report.record('P2-deps-scoped', !text(y).includes(`AIX waiting ${RUN}`), "pm2's list leaves out pm's project");
   });
 
+  report.start('Phase 3: team intelligence (database answers)');
+  const names = (a) => (a?.facts || []).filter((b) => b.type === 'table').flatMap((b) => b.rows.map((r) => r[0]?.text));
+  await step('P3-overloaded', async () => {
+    const mine = answerOf(await askAi('pm', 'Who is overloaded?'));
+    const theirs = answerOf(await askAi('pm2', 'Who is overloaded?'));
+    report.record('P3-workload', mine?.kind === 'direct' && mine?.title === 'Team workload' && names(mine).includes('Arjun Developer') && names(mine).includes('Meera Designer'), `pm's team includes the Website Redesign people (${names(mine).length} people)`);
+    report.record('P3-workload-scoped', theirs?.kind === 'direct' && names(theirs).includes('Meera Designer') && !names(theirs).includes('Arjun Developer'), `pm2's team: ${names(theirs).join(', ')}`);
+    report.record('P3-workload-why', /overdue tasks|of open work|logged this week|Light load/.test(text(mine)), 'each state says why');
+  });
+  await step('P3-capacity', async () => {
+    const a = answerOf(await askAi('pm', 'Who is available for a new task?'));
+    report.record('P3-capacity', a?.kind === 'direct' && a?.title === 'Who has capacity', a?.title);
+  });
+  await step('P3-project-team', async () => {
+    const a = answerOf(await askAi('pm', 'Which team members are working on Globex Portal?'));
+    report.record('P3-project-team-other', a?.kind === 'refused', "pm asking for pm2's project team: not found");
+    const b = answerOf(await askAi('pm2', 'Which team members are working on Globex Portal?'));
+    report.record('P3-project-team', b?.kind === 'direct' && names(b).includes('Meera Designer'), `pm2's project team: ${names(b).join(', ')}`);
+  });
+  await step('P3-performance', async () => {
+    const a = answerOf(await askAi('pm2', 'Who has completed the most tasks this month?'));
+    report.record('P3-performance', a?.kind === 'direct' && /^Performance since/.test(a?.title || '') && !names(a).includes('Arjun Developer'), `pm2 sees only their people: ${names(a).join(', ')}`);
+  });
+  await step('P3-departments', async () => {
+    const a = answerOf(await askAi('superadmin', 'Which teams are overloaded?'));
+    report.record('P3-departments', a?.kind === 'direct' && a?.title === 'Workload by department', a?.title);
+  });
+
   report.start('AI answers (fake Groq server)');
   await step('AI-summary', async () => {
     const r = await askAi('pm', 'Summarize Website Redesign (scenario summary)', pmConv);
     const a = answerOf(r);
     report.record('AI-summary', r.status === 200 && a?.kind === 'model' && a?.facts?.length > 0 && a?.analysis?.[0] === 'The project has overdue work.' && a?.recommendations?.length === 1, 'facts from the tools, analysis and recommendations from the model, kept apart');
     const last = seen[seen.length - 1];
-    report.record('AI-tools-offered', (last.tools || []).map((t) => t.function.name).sort().join(',') === 'deadlines,dependencies,find,overview,person_workload,project_risks,project_summary,project_timeline,recent_activity,tasks', 'only the ten read-only tools are offered');
+    report.record('AI-tools-offered', (last.tools || []).map((t) => t.function.name).sort().join(',') === 'deadlines,department_workload,dependencies,find,manager_summary,overview,performance,person_workload,project_risks,project_summary,project_timeline,recent_activity,tasks,team_workload', 'only the 14 read-only tools are offered');
     report.record('AI-no-sql', !JSON.stringify(last).toLowerCase().includes('select ') && !JSON.stringify(last).includes('DATABASE_URL'), 'no SQL or connection details sent to the provider');
     const { data: u } = await admin.from('ai_usage').select('kind, provider, input_tokens, output_tokens').eq('user_id', ids.pm).order('created_at', { ascending: false }).limit(1);
     report.record('AI-usage', u?.[0]?.kind === 'model' && u?.[0]?.provider === 'groq' && u?.[0]?.input_tokens > 0, `usage ${u?.[0]?.input_tokens} in / ${u?.[0]?.output_tokens} out`);
+  });
+  await step('AI-teamsum', async () => {
+    const a = answerOf(await askAi('pm', 'Summarize my team (scenario teamsum)'));
+    report.record('AI-teamsum', a?.kind === 'model' && JSON.stringify(a?.facts || []).includes('Waiting for review') && a?.analysis?.[0] === 'The team has overdue work.', 'manager summary facts plus the AI analysis');
   });
   await step('AI-followup', async () => {
     const r = await askAi('pm', 'Which tasks are delaying it? (scenario followup)', pmConv);

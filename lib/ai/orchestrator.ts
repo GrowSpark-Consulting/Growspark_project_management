@@ -96,7 +96,7 @@ function systemPrompt(ctx: ApiCtx, scope: AiScope, remembered: Entity[]): string
     '- A tool answering "not found" means the user cannot see it: say you could not find it among their projects; never guess.',
     '- The app shows the tool results to the user as the facts, so do not repeat tables.',
     '- Do not claim causes or links between items that the data does not show.',
-    '- Reply with JSON only: {"analysis": ["..."], "recommendations": ["..."]}. analysis = your interpretation of the data; recommendations = concrete next steps based only on the data. Each item is ONE sentence of at most 30 words; at most 4 items each; [] when not applicable. Use names, never ids.',
+    '- When you have the data, write your answer as plain reply text (never as a tool call) containing only this JSON: {"analysis": ["..."], "recommendations": ["..."]}. analysis = your interpretation of the data; recommendations = concrete next steps based only on the data. Each item is ONE sentence of at most 30 words; at most 4 items each; [] when not applicable. Use names, never ids.',
     remembered.length ? `Discussed earlier in this conversation (use these ids for "it", "them", "this project"): ${remembered.map((e) => `${e.type} "${e.label}" id=${e.id}`).join('; ')}` : 'Nothing was discussed earlier in this conversation.',
     scope.projectIds.length ? '' : 'The user has no projects in scope.',
   ].filter(Boolean).join('\n');

@@ -7,7 +7,7 @@
 import type { TaskFilter } from '@/lib/ai/insights';
 
 export type Route = {
-  tool: 'tasks' | 'deadlines' | 'overview' | 'project_summary' | 'person_workload' | 'project_risks' | 'project_timeline' | 'recent_activity' | 'dependencies';
+  tool: 'tasks' | 'deadlines' | 'overview' | 'project_summary' | 'person_workload' | 'project_risks' | 'project_timeline' | 'recent_activity' | 'dependencies' | 'team_workload' | 'department_workload' | 'performance';
   args: Record<string, unknown>;
   /** A name to resolve with `find` before running the tool */
   target?: { name: string; kind: 'project' | 'person' | 'any' };
@@ -38,7 +38,10 @@ function cleanName(raw: string): string {
 
 export function routeQuestion(message: string): Route | null {
   const q = message.toLowerCase().replace(/\s+/g, ' ').trim().replace(/[?.!]+$/, '').trim();
-  if (!q || PRONOUNS.test(q) || AI_WORDS.test(q)) return null;
+  if (!q || PRONOUNS.test(q)) return null;
+  const team = teamRoute(q);
+  if (team) return team;
+  if (AI_WORDS.test(q)) return null;
   const mentionsTasks = /\btasks?\b|\bwork items?\b/.test(q);
   const mentionsProjects = /\bprojects?\b/.test(q);
 
@@ -114,5 +117,23 @@ export function routeQuestion(message: string): Route | null {
   const status = q.match(/\b(?:status|progress|completion|how far along) (?:of |is |for |in )?(?:the )?(?:project )?([a-z0-9][\w &.'-]{1,60})$/) || q.match(/^how is (?:the )?(?:project )?([a-z0-9][\w &.'-]{1,60}) (?:doing|going)$/);
   if (status) return { tool: 'project_summary', args: {}, target: { name: cleanName(status[1]), kind: 'project' } };
 
+  return null;
+}
+
+/** Team questions with a database answer: overloaded, capacity, workload distribution, by department, performance. */
+function teamRoute(q: string): Route | null {
+  if (/\b(why|should|recommend|suggest|explain|summar\w*|compare|what can|how can)\b/.test(q)) return null;
+  const onProject = q.match(/\b(?:team members|people|employees|who is|who are|members) (?:are |is )?(?:working |assigned )?on (?:the )?(?:project )?([a-z0-9][\w &.'-]{1,60})$/);
+  if (onProject) return { tool: 'team_workload', args: {}, target: { name: cleanName(onProject[1]), kind: 'project' } };
+  if (/\b(teams?|departments?)\b.*\b(overloaded|workload|busiest|capacity)\b|\bworkload (by|per|across) (team|department)s?\b/.test(q)) return { tool: 'department_workload', args: {} };
+  if (/\b(overloaded|over capacity|too much work|need\w* (help|assistance))\b/.test(q)) return { tool: 'team_workload', args: {} };
+  if (/\b(available|capacity|free|room) for (a |another |more )?(new )?(task|work)\b|\bwho (is available|has capacity|has room|is free)\b|\bwho can take\b/.test(q)) return { tool: 'team_workload', args: { sort: 'capacity' } };
+  if (/\bmost overdue\b|\boverdue (tasks|work) by person\b/.test(q)) return { tool: 'team_workload', args: { sort: 'overdue' } };
+  if (/\bworkload (distribution|across)\b|\bteam'?s? workload\b|\bteam workload\b|\b(employees|people|team members) (with|have|has) (pending|open) tasks\b|\bpending tasks\b.*\b(employees|people|team)\b/.test(q)) return { tool: 'team_workload', args: {} };
+  if (/\b(completed|finished|closed) the most\b|\btop performers?\b|\bperformance\b|\bon[- ]time (rate|completion)\b/.test(q)) {
+    const n = q.match(/last (\d{1,3}) days/);
+    const days = n ? Number(n[1]) : /\bthis week\b|\blast week\b/.test(q) ? 7 : /\bthis year\b/.test(q) ? 365 : 30;
+    return { tool: 'performance', args: { days } };
+  }
   return null;
 }

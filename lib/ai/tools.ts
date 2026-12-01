@@ -6,7 +6,7 @@
  */
 import { z } from 'zod';
 import type { ApiCtx } from '@/lib/api/context';
-import { find, projectSummary, taskList, deadlines, overview, personWorkload, projectRisks, projectTimeline, recentActivity, blockingDependencies, TASK_FILTERS, type AiScope } from '@/lib/ai/insights';
+import { find, projectSummary, taskList, deadlines, overview, personWorkload, projectRisks, projectTimeline, recentActivity, blockingDependencies, teamWorkload, departmentWorkload, performance, managerSummary, TASK_FILTERS, type AiScope } from '@/lib/ai/insights';
 import type { Block, Entity, ToolOutput } from '@/lib/ai/types';
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
@@ -239,6 +239,73 @@ export const TOOLS: ToolDef[] = [
         ? [{ type: 'table', columns: ['Task', 'Waiting on', 'Its status', 'Its due date', 'Project'], rows: d.waiting.map((w: any) => [{ text: w.task, href: taskLink(w.project_id, w.task_id) }, { text: w.waiting_on, href: taskLink(w.project_id, w.waiting_on_id) }, { text: STATUS[w.waiting_on_status] || w.waiting_on_status }, { text: `${w.waiting_on_due || '-'}${w.late ? ' (late)' : ''}` }, { text: w.project, href: projectLink(w.project_id) }]) }]
         : [{ type: 'list', items: ['No open task is waiting on an unfinished task.'] }];
       return { title: 'Tasks waiting on other tasks', data: d, facts, calculated: [`${d.total} waiting, ${d.waiting.filter((w: any) => w.late).length} of those shown on a late task`], entities };
+    },
+  },
+  {
+    name: 'team_workload',
+    description: 'Workload per person in scope with overloaded / has-capacity states and reasons; optionally one project or department; sort by load, capacity or overdue.',
+    parameters: { type: 'object', properties: { project_id: { type: 'string' }, department_id: { type: 'string' }, sort: { type: 'string', enum: ['load', 'capacity', 'overdue'] } } },
+    args: z.object({ project_id: uuid.optional(), department_id: uuid.optional(), sort: z.enum(['load', 'capacity', 'overdue']).optional() }),
+    run: async (ctx, scope, a) => {
+      const d = await teamWorkload(ctx, scope, a);
+      const entities: Entity[] = d.people.map((p: any) => ({ type: 'person' as const, id: p.id, label: p.name }));
+      const facts: Block[] = d.people.length
+        ? [{ type: 'table', columns: ['Person', 'State', 'Open', 'Overdue', 'Open work', 'Logged this week', 'Why'], rows: d.people.map((p: any) => [
+          { text: p.name }, { text: p.state }, { text: String(p.open_tasks) }, { text: String(p.overdue) },
+          { text: `${p.open_estimate_hours}h${p.without_estimate ? ` (+${p.without_estimate} unestimated)` : ''}` },
+          { text: `${p.logged_this_week}h of ${p.available_this_week}h${p.availability_is_default ? '*' : ''}` },
+          { text: p.reasons.join('; ') || (p.state === 'has capacity' ? 'Light load, nothing overdue' : '-') },
+        ]) }]
+        : [{ type: 'list', items: ['Nobody in scope matches.'] }];
+      const calculated = [`${d.overloaded} overloaded, ${d.with_capacity} with capacity, of ${d.total} people`];
+      if (d.people.some((p: any) => p.availability_is_default)) calculated.push('* availability not set for this week, so the default 40h is used');
+      return { title: a.sort === 'capacity' ? 'Who has capacity' : a.sort === 'overdue' ? 'Overdue work by person' : 'Team workload', data: d, facts, calculated, entities };
+    },
+  },
+  {
+    name: 'department_workload',
+    description: 'Workload per department (people, open and overdue tasks, overloaded people) to compare teams.',
+    parameters: { type: 'object', properties: {} },
+    args: z.object({}).passthrough(),
+    run: async (ctx, scope) => {
+      const d = await departmentWorkload(ctx, scope);
+      const facts: Block[] = d.departments.length
+        ? [{ type: 'table', columns: ['Department', 'People', 'Open tasks', 'Per person', 'Overdue', 'Overloaded', 'With capacity'], rows: d.departments.map((g: any) => [{ text: g.name }, { text: String(g.people) }, { text: String(g.open) }, { text: String(g.open_per_person) }, { text: String(g.overdue) }, { text: String(g.overloaded) }, { text: String(g.with_capacity) }]) }]
+        : [{ type: 'list', items: ['No people in scope.'] }];
+      return { title: 'Workload by department', data: d, facts, calculated: ['A person in several departments counts in each'], entities: [] };
+    },
+  },
+  {
+    name: 'performance',
+    description: 'Tasks completed in the last N days (default 30) per person, on-time share and overdue now; optionally one person.',
+    parameters: { type: 'object', properties: { days: { type: 'integer', minimum: 1, maximum: 365 }, person_id: { type: 'string' } } },
+    args: z.object({ days: z.number().int().min(1).max(365).optional(), person_id: uuid.optional() }),
+    run: async (ctx, scope, a) => {
+      const d = await performance(ctx, scope, a);
+      const entities: Entity[] = d.people.map((p: any) => ({ type: 'person' as const, id: p.id, label: p.name }));
+      const facts: Block[] = d.people.length
+        ? [{ type: 'table', columns: ['Person', 'Completed', 'On time', 'Late', 'Overdue now'], rows: d.people.map((p: any) => [{ text: p.name }, { text: String(p.completed) }, { text: p.on_time_percent == null ? '-' : `${p.on_time} (${p.on_time_percent}%)` }, { text: String(p.late) }, { text: String(p.overdue_now) }]) }]
+        : [{ type: 'list', items: ['Nobody in scope.'] }];
+      return { title: `Performance since ${d.since}`, data: d, facts, calculated: [`${d.total_completed} tasks completed${d.on_time_percent == null ? '' : `, ${d.on_time_percent}% on time`} (on time = done by the due date, or no due date)`], entities };
+    },
+  },
+  {
+    name: 'manager_summary',
+    description: "The user's team and projects at a glance: counts, top risks, people needing attention, people with capacity, reviews waiting, last 7 days.",
+    parameters: { type: 'object', properties: {} },
+    args: z.object({}).passthrough(),
+    run: async (ctx, scope) => {
+      const d = await managerSummary(ctx, scope);
+      const facts: Block[] = [{ type: 'stats', items: [
+        { label: 'Projects', value: `${d.projects.active} active, ${d.projects.overdue} past their end date` },
+        { label: 'Open tasks', value: `${d.tasks.open} (${d.tasks.overdue} overdue, ${d.tasks.due_this_week} due in 7 days)` },
+        { label: 'Waiting for review', value: String(d.waiting_for_review) },
+        { label: 'Last 7 days', value: `${d.last_7_days.created} tasks created, ${d.last_7_days.completed} approved or done` },
+        { label: 'Has capacity', value: d.with_capacity.join(', ') || 'Nobody by the rules' },
+      ] }];
+      if (d.top_risks.length) facts.push({ type: 'table', columns: ['Top risk', 'Level', 'Why'], rows: d.top_risks.map((r: any) => [{ text: r.name }, { text: r.level }, { text: r.reasons.join('; ') }]) });
+      if (d.needs_attention.length) facts.push({ type: 'table', columns: ['Needs attention', 'Why'], rows: d.needs_attention.map((p: any) => [{ text: p.name }, { text: p.reasons.join('; ') }]) });
+      return { title: d.scope === 'organisation' ? 'Organisation summary' : 'Your team and projects', data: d, facts, calculated: [`Task completion rate: ${d.tasks.completion_rate_percent}%`], entities: [] };
     },
   },
 ];

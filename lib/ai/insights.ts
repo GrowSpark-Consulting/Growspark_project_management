@@ -425,3 +425,156 @@ export async function blockingDependencies(ctx: ApiCtx, scope: AiScope, projectI
     .sort((a, b) => Number(b.late) - Number(a.late) || String(a.waiting_on_due || '9999').localeCompare(String(b.waiting_on_due || '9999')));
   return { waiting: waiting.slice(0, MAX_ROWS), total: waiting.length };
 }
+
+// ---------------------------------------------------------------------------------------------------------------
+// Phase 3: team intelligence
+// ---------------------------------------------------------------------------------------------------------------
+/**
+ * Workload rules (each state says why):
+ *   overloaded   3 or more overdue tasks, or open estimated work over twice this week's available hours, or more
+ *                hours logged this week than available
+ *   has capacity no overdue tasks, at most 3 open tasks and open estimated work under half of this week's hours
+ * Available hours come from the person's availability for this week, else the app's default of 40.
+ */
+async function departmentsOf(ctx: ApiCtx, userIds: string[]): Promise<Map<string, Array<{ id: string; name: string }>>> {
+  const out = new Map<string, Array<{ id: string; name: string }>>();
+  if (!userIds.length) return out;
+  const [roles, direct] = await Promise.all([
+    ctx.admin.from('user_roles').select('user_id, roles!user_roles_role_id_fkey(department_id)').in('user_id', userIds),
+    ctx.admin.from('department_members').select('user_id, department_id').in('user_id', userIds),
+  ]);
+  const pairs: Array<[string, string]> = [];
+  for (const r of (roles.data || []) as any[]) { const role = Array.isArray(r.roles) ? r.roles[0] : r.roles; if (role?.department_id) pairs.push([r.user_id, role.department_id]); }
+  for (const r of (direct.data || []) as any[]) if (r.department_id) pairs.push([r.user_id, r.department_id]);
+  const deptIds = [...new Set(pairs.map(([, d]) => d))];
+  const { data: depts } = deptIds.length ? await ctx.admin.from('departments').select('id, name').in('id', deptIds) : { data: [] };
+  const dname = new Map(((depts || []) as any[]).map((d) => [d.id, d.name]));
+  for (const [u, d] of pairs) {
+    const list = out.get(u) || [];
+    if (!list.some((x) => x.id === d) && dname.has(d)) list.push({ id: d, name: dname.get(d) });
+    out.set(u, list);
+  }
+  return out;
+}
+
+export async function teamWorkload(ctx: ApiCtx, scope: AiScope, args: { project_id?: string; department_id?: string; sort?: 'load' | 'capacity' | 'overdue'; limit?: number }) {
+  if (args.project_id && !scope.projectIds.includes(args.project_id)) throw new OutOfScope('That project was');
+  const t = today(); const ws = weekStart();
+  let ids = [...scope.people];
+  if (args.project_id) {
+    const [m, p] = await Promise.all([
+      ctx.admin.from('project_assignments').select('user_id').eq('project_id', args.project_id).is('removed_at', null),
+      ctx.admin.from('projects').select('assigned_user_id').eq('id', args.project_id).maybeSingle(),
+    ]);
+    const onProject = new Set<string>([...((m.data || []) as any[]).map((r) => r.user_id), (p.data as any)?.assigned_user_id].filter(Boolean));
+    ids = ids.filter((id) => onProject.has(id));
+  }
+  if (!ids.length) return { people: [], total: 0, overloaded: 0, with_capacity: 0 };
+  const [profiles, tasks, entries, avail, depts] = await Promise.all([
+    ctx.admin.from('user_profiles').select('id, name, is_client, is_active').in('id', ids),
+    tasksIn(ctx, args.project_id ? [args.project_id] : scope.projectIds),
+    ctx.admin.from('time_entries').select('user_id, hours_logged').in('user_id', ids).gte('entry_date', ws).lte('entry_date', addDays(ws, 6)),
+    ctx.admin.from('user_availability').select('user_id, available_hours').in('user_id', ids).eq('week_start_date', ws),
+    departmentsOf(ctx, ids),
+  ]);
+  const byTask = await assigneeIdsByTask(ctx.admin, tasks.map((x) => x.id));
+  const open = tasks.filter((x) => !isDone(x.status));
+  const logged = new Map<string, number>(); for (const e of (entries.data || []) as any[]) logged.set(e.user_id, (logged.get(e.user_id) || 0) + Number(e.hours_logged || 0));
+  const available = new Map<string, number>(((avail.data || []) as any[]).map((a) => [a.user_id, Number(a.available_hours)]));
+  let rows = ((profiles.data || []) as any[]).filter((p) => !p.is_client && p.is_active !== false).map((p) => {
+    const mine = open.filter((x) => people(byTask, x).includes(p.id));
+    const overdue = mine.filter((x) => x.due_date && x.due_date.slice(0, 10) < t).length;
+    const estimate = Math.round(mine.reduce((s2, x) => s2 + Number(x.estimated_hours || 0), 0) * 10) / 10;
+    const hours = Math.round((logged.get(p.id) || 0) * 10) / 10;
+    const avail = available.get(p.id) ?? 40;
+    const reasons: string[] = [];
+    if (overdue >= 3) reasons.push(`${overdue} overdue tasks`);
+    if (avail > 0 && estimate > 2 * avail) reasons.push(`${estimate}h of open work against ${avail}h available this week`);
+    if (hours > avail) reasons.push(`${hours}h logged this week, more than the ${avail}h available`);
+    const capacity = !reasons.length && overdue === 0 && mine.length <= 3 && estimate < avail / 2;
+    return {
+      id: p.id, name: p.name || 'Team member', departments: (depts.get(p.id) || []).map((d) => d.name),
+      department_ids: (depts.get(p.id) || []).map((d) => d.id),
+      open_tasks: mine.length, overdue, high_priority: mine.filter((x) => HIGH.includes(x.priority)).length,
+      in_review: mine.filter((x) => normalizeStatus(x.status) === 'review').length,
+      open_estimate_hours: estimate, without_estimate: mine.filter((x) => x.estimated_hours == null).length,
+      logged_this_week: hours, available_this_week: avail, availability_is_default: !available.has(p.id),
+      state: reasons.length ? 'overloaded' : capacity ? 'has capacity' : 'normal', reasons,
+    };
+  });
+  if (args.department_id) rows = rows.filter((r) => r.department_ids.includes(args.department_id!));
+  const rank = (r: any) => (r.state === 'overloaded' ? 0 : r.state === 'normal' ? 1 : 2);
+  if (args.sort === 'capacity') rows.sort((a, b) => rank(b) - rank(a) || a.open_estimate_hours - b.open_estimate_hours || a.open_tasks - b.open_tasks);
+  else if (args.sort === 'overdue') rows.sort((a, b) => b.overdue - a.overdue || b.open_tasks - a.open_tasks);
+  else rows.sort((a, b) => rank(a) - rank(b) || b.overdue - a.overdue || b.open_estimate_hours - a.open_estimate_hours);
+  return {
+    people: rows.slice(0, args.limit || MAX_ROWS).map(({ department_ids: _d, ...r }) => r),
+    total: rows.length,
+    overloaded: rows.filter((r) => r.state === 'overloaded').length,
+    with_capacity: rows.filter((r) => r.state === 'has capacity').length,
+  };
+}
+
+export async function departmentWorkload(ctx: ApiCtx, scope: AiScope) {
+  // every person in scope (same rules as team_workload), not only the first rows
+  const full = (await teamWorkload(ctx, scope, { limit: 100000 })).people;
+  const groups = new Map<string, { name: string; people: number; open: number; overdue: number; overloaded: number; with_capacity: number; estimate: number }>();
+  for (const r of full) {
+    for (const d of r.departments.length ? r.departments : ['No department']) {
+      const g = groups.get(d) || { name: d, people: 0, open: 0, overdue: 0, overloaded: 0, with_capacity: 0, estimate: 0 };
+      g.people += 1; g.open += r.open_tasks; g.overdue += r.overdue; g.estimate += r.open_estimate_hours;
+      if (r.state === 'overloaded') g.overloaded += 1; if (r.state === 'has capacity') g.with_capacity += 1;
+      groups.set(d, g);
+    }
+  }
+  const departments = [...groups.values()].map((g) => ({ ...g, estimate: Math.round(g.estimate * 10) / 10, open_per_person: g.people ? Math.round((g.open / g.people) * 10) / 10 : 0 }))
+    .sort((a, b) => b.overloaded - a.overloaded || b.open_per_person - a.open_per_person);
+  return { departments };
+}
+
+
+export async function performance(ctx: ApiCtx, scope: AiScope, args: { days?: number; person_id?: string }) {
+  if (args.person_id && !scope.people.has(args.person_id)) throw new OutOfScope('That person was');
+  const days = Math.min(Math.max(args.days || 30, 1), 365);
+  const t = today(); const since = addDays(t, -days);
+  const tasks = await tasksIn(ctx, scope.projectIds);
+  const byTask = await assigneeIdsByTask(ctx.admin, tasks.map((x) => x.id));
+  const done = tasks.filter((x) => isDone(x.status) && x.completed_at && x.completed_at.slice(0, 10) >= since);
+  const open = tasks.filter((x) => !isDone(x.status));
+  const ids = args.person_id ? [args.person_id] : [...scope.people];
+  const nm = await names(ctx, ids);
+  const { data: profiles } = await ctx.admin.from('user_profiles').select('id, is_client, is_active').in('id', ids);
+  const staff = new Set(((profiles || []) as any[]).filter((p) => !p.is_client && p.is_active !== false).map((p) => p.id));
+  const rows = ids.filter((id) => staff.has(id)).map((id) => {
+    const mine = done.filter((x) => people(byTask, x).includes(id));
+    const onTime = mine.filter((x) => !x.due_date || x.completed_at.slice(0, 10) <= x.due_date.slice(0, 10)).length;
+    return {
+      id, name: nm.get(id) || 'Team member', completed: mine.length, on_time: onTime, late: mine.length - onTime,
+      on_time_percent: mine.length ? Math.round((onTime / mine.length) * 100) : null,
+      overdue_now: open.filter((x) => people(byTask, x).includes(id) && x.due_date && x.due_date.slice(0, 10) < t).length,
+    };
+  }).sort((a, b) => b.completed - a.completed || (b.on_time_percent ?? -1) - (a.on_time_percent ?? -1));
+  const totalDone = rows.reduce((s2, r) => s2 + r.completed, 0);
+  const totalOnTime = rows.reduce((s2, r) => s2 + r.on_time, 0);
+  return { days, since, people: rows.slice(0, MAX_ROWS), total_completed: totalDone, on_time_percent: totalDone ? Math.round((totalOnTime / totalDone) * 100) : null };
+}
+
+/** What a manager needs at a glance: counts, top risks, people needing attention, reviews waiting, this week's changes. */
+export async function managerSummary(ctx: ApiCtx, scope: AiScope) {
+  const [ov, risks, team, review, activity] = await Promise.all([
+    overview(ctx, scope),
+    projectRisks(ctx, scope),
+    teamWorkload(ctx, scope, {}),
+    taskList(ctx, scope, { filter: 'awaiting_review' }),
+    recentActivity(ctx, scope, { days: 7 }),
+  ]);
+  return {
+    scope: ov.scope,
+    projects: ov.projects, tasks: ov.tasks,
+    top_risks: risks.projects.slice(0, 3).map((p) => ({ name: p.name, level: p.level, reasons: p.reasons })),
+    needs_attention: team.people.filter((p) => p.state === 'overloaded').slice(0, 5).map((p) => ({ name: p.name, reasons: p.reasons })),
+    with_capacity: team.people.filter((p) => p.state === 'has capacity').slice(0, 5).map((p) => p.name),
+    waiting_for_review: review.total,
+    last_7_days: { created: activity.created, completed: activity.completed, changes: Object.values(activity.counts).reduce((a: number, b: any) => a + Number(b), 0) },
+  };
+}
