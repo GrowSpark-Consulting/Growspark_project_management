@@ -47,5 +47,11 @@ export async function POST(request: NextRequest) {
     })
     sent += 1
   }
+
+  // Assistant conversations are kept for 90 days after their last message (messages go with them)
+  const cutoff = new Date(Date.now() - 90 * 864e5).toISOString()
+  const { error: cleanupError } = await admin.from('ai_conversations').delete().lt('updated_at', cutoff)
+  if (cleanupError) logger.warn('assistant conversation clean-up failed', { error: cleanupError.message })
+
   return NextResponse.json({ success: true, checked: tasks?.length || 0, sent })
 }

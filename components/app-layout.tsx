@@ -6,6 +6,7 @@ import { useAuth } from '@/lib/hooks/useAuth';
 import { SidebarNavigation } from '@/components/sidebar';
 import { TopHeader } from '@/components/top-header';
 import { SidebarMobileDrawer } from '@/components/sidebar/sidebar-mobile-drawer';
+import { AssistantPanel } from '@/components/ai/assistant-panel';
 
 interface AppLayoutProps {
   children: React.ReactNode;
@@ -175,6 +176,9 @@ export function AppLayout({ children }: AppLayoutProps) {
           </div>
         </main>
       </div>
+
+      {/* The read-only project assistant (super admins and managers; the API checks again) */}
+      <AssistantPanel />
     </div>
   );
 }

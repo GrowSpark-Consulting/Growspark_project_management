@@ -1122,3 +1122,48 @@ model workflow_templates {
   workflow_nodes       workflow_nodes[]
   user_profiles        user_profiles?         @relation(fields: [created_by], references: [id], onDelete: NoAction, onUpdate: NoAction)
 }
+
+/// AI assistant: a user's conversation (migration 20261201000000_ai_assistant)
+model ai_conversations {
+  id          String        @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  user_id     String        @db.Uuid
+  title       String        @default("New conversation")
+  created_at  DateTime      @default(now()) @db.Timestamptz(6)
+  updated_at  DateTime      @default(now()) @db.Timestamptz(6)
+  ai_messages ai_messages[]
+  ai_usage    ai_usage[]
+
+  @@index([user_id, updated_at(sort: Desc)])
+}
+
+/// AI assistant: one message (text + small metadata: tools run and entity ids; no data copies)
+model ai_messages {
+  id               String           @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  conversation_id  String           @db.Uuid
+  role             String
+  content          String
+  metadata         Json             @default("{}")
+  created_at       DateTime         @default(now()) @db.Timestamptz(6)
+  ai_conversations ai_conversations @relation(fields: [conversation_id], references: [id], onDelete: Cascade, onUpdate: NoAction)
+
+  @@index([conversation_id, created_at])
+}
+
+/// AI assistant: one row per question, for daily limits and cost tracking
+model ai_usage {
+  id               String            @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  user_id          String            @db.Uuid
+  conversation_id  String?           @db.Uuid
+  kind             String
+  provider         String?
+  model            String?
+  input_tokens     Int               @default(0)
+  output_tokens    Int               @default(0)
+  latency_ms       Int?
+  status           String            @default("ok")
+  created_at       DateTime          @default(now()) @db.Timestamptz(6)
+  ai_conversations ai_conversations? @relation(fields: [conversation_id], references: [id], onUpdate: NoAction)
+
+  @@index([user_id, created_at(sort: Desc)])
+  @@index([created_at(sort: Desc)])
+}

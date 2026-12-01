@@ -1,0 +1,87 @@
+/**
+ * Answers without AI first. Count and list questions ("overdue tasks", "due this week", "how many active projects",
+ * "tasks assigned to Raja", "status of Website Redesign") map straight to a tool and are answered from the database
+ * with no tokens. Anything that asks why, what to do, for a summary or comparison, or that refers back to earlier
+ * messages ("it", "them") goes to the model, which has the conversation's entities.
+ */
+import type { TaskFilter } from '@/lib/ai/insights';
+
+export type Route = {
+  tool: 'tasks' | 'deadlines' | 'overview' | 'project_summary' | 'person_workload';
+  args: Record<string, unknown>;
+  /** A name to resolve with `find` before running the tool */
+  target?: { name: string; kind: 'project' | 'person' | 'any' };
+};
+
+const AI_WORDS = /\b(why|who|should|recommend|suggest|advice|advise|summar\w*|explain|compare|comparison|focus|bottleneck\w*|attention|intervene|intervention|prioriti[sz]\w*|top priorities|improve|plan|forecast|predict|may miss|on track|risks? (in|of|for)|biggest|most|least|what changed|happen\w*|report|overloaded|distribution|available for|employees?|team members?)\b/;
+const PRONOUNS = /\b(it|its|them|they|those|these|this project|that project|this task|that task|him|her|their)\b/;
+
+const TASK_FILTERS: Array<[RegExp, TaskFilter]> = [
+  [/\b(overdue|late|past due|missed)\b/, 'overdue'],
+  [/\bdue today\b|\btoday\b/, 'due_today'],
+  [/\bthis week\b|\bnext 7 days\b|\bdue soon\b|\bnext week\b/, 'due_week'],
+  [/\b(blocked|on hold|stuck)\b/, 'blocked'],
+  [/\b(in progress|ongoing)\b/, 'in_progress'],
+  [/\b(unassigned|not assigned|no assignee|without an? assignee|nobody|no one)\b/, 'unassigned'],
+  [/\b(waiting for (approval|review)|awaiting|for approval|pending review|need\w* review|to review)\b/, 'awaiting_review'],
+  [/\b(not (been )?updated|stale|inactive|no updates?)\b/, 'stale'],
+  [/\b(highest priority|high priority|urgent|critical)\b/, 'high_priority'],
+];
+
+const TRAILING = /\s+(currently|right now|now|today|please|so far|at the moment|this week|project)$/;
+
+function cleanName(raw: string): string {
+  let s = raw.replace(/[?.!,]+$/g, '').trim().replace(/^(the|project)\s+/, '').trim();
+  for (let i = 0; i < 3; i++) s = s.replace(TRAILING, '').trim();
+  return s.replace(/^(the|project)\s+/, '').trim();
+}
+
+export function routeQuestion(message: string): Route | null {
+  const q = message.toLowerCase().replace(/\s+/g, ' ').trim().replace(/[?.!]+$/, '').trim();
+  if (!q || PRONOUNS.test(q) || AI_WORDS.test(q)) return null;
+  const mentionsTasks = /\btasks?\b|\bwork items?\b/.test(q);
+  const mentionsProjects = /\bprojects?\b/.test(q);
+
+  // "tasks assigned to Raja", "Raja's tasks", "tasks of Raja"
+  const person = q.match(/\bassigned to ([a-z][\w .'-]{1,60})$/) || q.match(/^(?:what are |show (?:me )?)?([a-z][\w .'-]{1,40})'s tasks\b/) || q.match(/\btasks (?:of|for) ([a-z][\w .'-]{1,60})$/);
+
+  if (mentionsTasks || (!mentionsProjects && TASK_FILTERS.some(([re]) => re.test(q)) && !/\bdeadlines?\b/.test(q))) {
+    const filter = (TASK_FILTERS.find(([re]) => re.test(q))?.[1]) || (person ? 'open' : null);
+    if (filter) {
+      if (person) return { tool: 'tasks', args: { filter }, target: { name: cleanName(person[1]), kind: 'person' } };
+      const scoped = q.match(/\b(?:in|on|for) (?:the )?(?:project )?([a-z0-9][\w &.'-]{1,60})$/);
+      if (scoped && !/^(today|this week|the next 7 days|next week|approval|review)$/.test(cleanName(scoped[1]))) {
+        return { tool: 'tasks', args: { filter }, target: { name: cleanName(scoped[1]), kind: 'any' } };
+      }
+      return { tool: 'tasks', args: { filter } };
+    }
+  }
+
+  // Deadlines and milestones in a period
+  if (/\bdeadlines?\b|\bmilestones? (are |is )?(due|coming)\b|\bupcoming (milestones?|timeline)\b|\bscheduled to (finish|end)\b|\b(finish|end)(ing)? this month\b/.test(q)) {
+    const n = q.match(/next (\d{1,2}) days/);
+    const days = n ? Number(n[1]) : /\bmonth\b/.test(q) ? 30 : /\bnext week\b/.test(q) ? 14 : 7;
+    const scoped = q.match(/\b(?:in|on|for) (?:the )?(?:project )?([a-z0-9][\w &.'-]{1,60})$/);
+    const name = scoped ? cleanName(scoped[1]) : '';
+    if (name && !/^(this|next|the next|this month|next month|next week|this week|\d+ days)/.test(name)) {
+      return { tool: 'deadlines', args: { days }, target: { name, kind: 'project' } };
+    }
+    return { tool: 'deadlines', args: { days } };
+  }
+
+  // Counts and organisation overview; projects at risk / overdue / delayed (rule-based, with reasons)
+  if (/\bhow many\b.*\bprojects?\b|\b(overview|organi[sz]ation[- ]wide|company[- ]wide)\b|\bcompletion rate\b|\bactive projects\b/.test(q)
+    || (mentionsProjects && /\b(at risk|overdue|delayed|behind|late)\b/.test(q))) {
+    return { tool: 'overview', args: {} };
+  }
+
+  // One person's workload
+  const workload = q.match(/\b(?:workload|capacity|how busy is|load) (?:of |for )?([a-z][\w .'-]{1,60})$/) || q.match(/\b([a-z][\w .'-]{1,40})'s (?:current )?(?:workload|capacity)\b/);
+  if (workload) return { tool: 'person_workload', args: {}, target: { name: cleanName(workload[1]), kind: 'person' } };
+
+  // One project's status, progress or milestones
+  const status = q.match(/\b(?:status|progress|completion|timeline|milestones|how far along) (?:of |is |for |in )?(?:the )?(?:project )?([a-z0-9][\w &.'-]{1,60})$/) || q.match(/^how is (?:the )?(?:project )?([a-z0-9][\w &.'-]{1,60}) (?:doing|going)$/);
+  if (status) return { tool: 'project_summary', args: {}, target: { name: cleanName(status[1]), kind: 'project' } };
+
+  return null;
+}

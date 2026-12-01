@@ -186,7 +186,8 @@ async function main() {
   const follow = async (who, base, pick, meta) => {
     const chunks = [];
     let cursor = null;
-    for (let i = 0; i < 20; i++) {
+    // Up to 1,000 rows: the local test database keeps notifications from earlier runs
+    for (let i = 0; i < 100; i++) {
       const r = await call(env, who, 'GET', `${base}${base.includes('?') ? '&' : '?'}limit=10${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`);
       if (r.status !== 200) return { error: `HTTP ${r.status} ${r.text.slice(0, 120)}`, chunks };
       const m = meta(r);
