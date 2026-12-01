@@ -214,23 +214,12 @@ export async function overview(ctx: ApiCtx, scope: AiScope) {
   for (const p of projects) statusCounts[p.status || 'planning'] = (statusCounts[p.status || 'planning'] || 0) + 1;
   const done = tasks.filter((x) => isDone(x.status)).length;
   const open = tasks.filter((x) => !isDone(x.status));
-  // Risk rules: each flag carries its reason (no flag without data behind it)
-  const atRisk = projects.filter((p) => p.status !== 'complete').map((p) => {
-    const pt = byProject.get(p.id) || [];
-    const reasons: string[] = [];
-    if (p.end_date && p.end_date.slice(0, 10) < t) reasons.push(`past its end date (${p.end_date.slice(0, 10)})`);
-    const overdueHigh = pt.filter((x) => !isDone(x.status) && x.due_date && x.due_date.slice(0, 10) < t && HIGH.includes(x.priority)).length;
-    if (overdueHigh) reasons.push(`${overdueHigh} overdue high-priority task${overdueHigh > 1 ? 's' : ''}`);
-    const severe = ((risks.data || []) as any[]).filter((r) => r.project_id === p.id && ['high', 'critical'].includes(r.severity)).length;
-    if (severe) reasons.push(`${severe} open high or critical risk${severe > 1 ? 's' : ''}`);
-    const progress = projectProgress(pt); const elapsed = elapsedPercent(p.start_date, p.end_date, t);
-    if (elapsed != null && pt.length && elapsed - progress >= 25) reasons.push(`${progress}% done with ${elapsed}% of the schedule gone`);
-    return { id: p.id, name: p.name, reasons, progress_percent: progress };
-  }).filter((r) => r.reasons.length).sort((a, b) => b.reasons.length - a.reasons.length);
+  // Risk rules: the same rule set as project_risks (each flag carries its reason)
+  const atRisk = (await riskReport(ctx, projects, tasks, (risks.data || []) as any[])).filter((r) => r.reasons.length);
   return {
     projects: { total: projects.length, by_status: statusCounts, active: projects.filter((p) => p.status !== 'complete').length, overdue: projects.filter((p) => p.status !== 'complete' && p.end_date && p.end_date.slice(0, 10) < t).length },
     tasks: { total: tasks.length, open: open.length, done, completion_rate_percent: tasks.length ? Math.round((done / tasks.length) * 100) : 0, overdue: open.filter((x) => x.due_date && x.due_date.slice(0, 10) < t).length, due_this_week: open.filter((x) => x.due_date && x.due_date.slice(0, 10) >= t && x.due_date.slice(0, 10) <= weekEnd).length },
-    at_risk: atRisk.slice(0, 8),
+    at_risk: atRisk.slice(0, 8).map((r) => ({ id: r.id, name: r.name, reasons: r.reasons, progress_percent: r.progress_percent, level: r.level })),
     at_risk_total: atRisk.length,
     scope: scope.all ? 'organisation' : 'your projects',
   };
@@ -268,4 +257,171 @@ export async function personWorkload(ctx: ApiCtx, scope: AiScope, personId: stri
     next_due: open.filter((x) => x.due_date).sort((a, b) => a.due_date.localeCompare(b.due_date)).slice(0, 5)
       .map((x) => ({ id: x.id, name: x.name, project_id: x.project_id, project: projects.get(x.project_id) || 'Project', due_date: x.due_date.slice(0, 10), status: normalizeStatus(x.status) })),
   };
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Phase 2: risks, timeline, recent activity, dependencies
+// ---------------------------------------------------------------------------------------------------------------
+const STALE_BLOCKED_DAYS = 5;
+
+/**
+ * The risk rules, per project. A project is at risk only when at least one rule fires, and every flag says why:
+ * past its end date; overdue tasks (high-priority ones counted apart); progress well behind the schedule elapsed;
+ * a milestone due within 7 days with tasks due by then still open; tasks on hold for more than 5 days; high-priority
+ * work with nobody assigned; tasks waiting on late dependencies; people blocked on their part; open high or critical
+ * risks logged in the project.
+ */
+async function riskReport(ctx: ApiCtx, projects: any[], tasks: any[], risks: any[]) {
+  const t = today(); const week = addDays(t, 7); const staleBefore = addDays(t, -STALE_BLOCKED_DAYS);
+  const ids = projects.map((p) => p.id);
+  const taskIds = tasks.map((x) => x.id);
+  const [ms, deps, parts, byTask] = await Promise.all([
+    ids.length ? ctx.admin.from('milestones').select('project_id, name, date, status, completed_at').in('project_id', ids).gte('date', t).lte('date', week) : Promise.resolve({ data: [] }),
+    taskIds.length ? ctx.admin.from('task_dependencies').select('task_id, depends_on_task_id').in('task_id', taskIds) : Promise.resolve({ data: [] }),
+    taskIds.length ? ctx.admin.from('task_assignees').select('task_id').eq('status', 'blocked').in('task_id', taskIds) : Promise.resolve({ data: [] }),
+    assigneeIdsByTask(ctx.admin, taskIds),
+  ]);
+  const taskById = new Map(tasks.map((x) => [x.id, x]));
+  const blockedParts = new Set(((parts.data || []) as any[]).map((r) => r.task_id));
+  return projects.filter((p) => p.status !== 'complete').map((p) => {
+    const pt = tasks.filter((x) => x.project_id === p.id);
+    const open = pt.filter((x) => !isDone(x.status));
+    const reasons: string[] = [];
+    let score = 0;
+    const add = (weight: number, reason: string) => { score += weight; reasons.push(reason); };
+    if (p.end_date && p.end_date.slice(0, 10) < t) add(3, `past its end date (${p.end_date.slice(0, 10)})`);
+    const overdue = open.filter((x) => x.due_date && x.due_date.slice(0, 10) < t);
+    const overdueHigh = overdue.filter((x) => HIGH.includes(x.priority)).length;
+    if (overdueHigh) add(2, `${overdueHigh} overdue high-priority task${overdueHigh > 1 ? 's' : ''}`);
+    if (overdue.length - overdueHigh > 0) add(1, `${overdue.length - overdueHigh} other overdue task${overdue.length - overdueHigh > 1 ? 's' : ''}`);
+    const progress = projectProgress(pt); const elapsed = elapsedPercent(p.start_date, p.end_date, t);
+    if (elapsed != null && pt.length && elapsed - progress >= 25) add(2, `${progress}% done with ${elapsed}% of the schedule gone`);
+    for (const m of ((ms.data || []) as any[]).filter((m) => m.project_id === p.id && !m.completed_at && m.status !== 'completed' && m.status !== 'done')) {
+      const before = open.filter((x) => x.due_date && x.due_date.slice(0, 10) <= m.date.slice(0, 10)).length;
+      if (before) add(1, `milestone "${m.name}" is due ${m.date.slice(0, 10)} with ${before} task${before > 1 ? 's' : ''} due by then still open`);
+    }
+    const stuck = open.filter((x) => ['on_hold'].includes(normalizeStatus(x.status)) && String(x.updated_at || '').slice(0, 10) < staleBefore).length;
+    if (stuck) add(1, `${stuck} task${stuck > 1 ? 's' : ''} on hold for more than ${STALE_BLOCKED_DAYS} days`);
+    const unassignedHigh = open.filter((x) => HIGH.includes(x.priority) && people(byTask, x).length === 0).length;
+    if (unassignedHigh) add(1, `${unassignedHigh} high-priority task${unassignedHigh > 1 ? 's' : ''} with nobody assigned`);
+    const waiting = ((deps.data || []) as any[]).filter((d) => {
+      const task = taskById.get(d.task_id); const dep = taskById.get(d.depends_on_task_id);
+      return task && task.project_id === p.id && !isDone(task.status) && dep && !isDone(dep.status) && dep.due_date && dep.due_date.slice(0, 10) < t;
+    }).length;
+    if (waiting) add(1, `${waiting} task${waiting > 1 ? 's' : ''} waiting on late dependencies`);
+    const blocked = open.filter((x) => blockedParts.has(x.id)).length;
+    if (blocked) add(1, `${blocked} task${blocked > 1 ? 's' : ''} where someone reported a blocker`);
+    const severe = risks.filter((r) => r.project_id === p.id && ['high', 'critical'].includes(r.severity)).length;
+    if (severe) add(2, `${severe} open high or critical risk${severe > 1 ? 's' : ''} logged`);
+    return { id: p.id, name: p.name, level: score >= 4 ? 'high' : score >= 2 ? 'medium' : score > 0 ? 'low' : 'none', score, reasons, progress_percent: progress };
+  }).sort((a, b) => b.score - a.score);
+}
+
+export async function projectRisks(ctx: ApiCtx, scope: AiScope, projectId?: string) {
+  if (projectId && !scope.projectIds.includes(projectId)) throw new OutOfScope('That project was');
+  const projects = (await projectsIn(ctx, scope)).filter((p) => !projectId || p.id === projectId);
+  const ids = projects.map((p) => p.id);
+  const [tasks, risks] = await Promise.all([
+    tasksIn(ctx, ids),
+    ids.length ? ctx.admin.from('project_issues').select('project_id, severity').in('project_id', ids).eq('kind', 'risk').neq('status', 'resolved') : Promise.resolve({ data: [] }),
+  ]);
+  const report = await riskReport(ctx, projects, tasks, (risks.data || []) as any[]);
+  return { projects: report.filter((r) => projectId || r.reasons.length).slice(0, 12), checked: report.length, at_risk: report.filter((r) => r.reasons.length).length };
+}
+
+export async function projectTimeline(ctx: ApiCtx, scope: AiScope, projectId: string) {
+  if (!scope.projectIds.includes(projectId)) throw new OutOfScope('That project was');
+  const t = today();
+  const [p, tasksRes, ms] = await Promise.all([
+    ctx.admin.from('projects').select('id, name, status, start_date, end_date').eq('id', projectId).maybeSingle(),
+    ctx.admin.from('tasks').select('id, name, status, priority, start_date, due_date, parent_task_id, completed_at').eq('project_id', projectId),
+    ctx.admin.from('milestones').select('id, name, date, status, completed_at').eq('project_id', projectId).order('date'),
+  ]);
+  const project = p.data as any;
+  if (!project) throw new OutOfScope('That project was');
+  const tasks = (tasksRes.data || []) as any[];
+  const top = tasks.filter((x) => !x.parent_task_id);
+  const remaining = top.filter((x) => !isDone(x.status)).length;
+  const doneRecently = top.filter((x) => isDone(x.status) && x.completed_at && x.completed_at.slice(0, 10) >= addDays(t, -14)).length;
+  // Projection from the last 14 days' pace; none without recent completions (never invented)
+  const projected = remaining === 0 ? t : doneRecently > 0 ? addDays(t, Math.ceil(remaining / (doneRecently / 14))) : null;
+  const milestones = ((ms.data || []) as any[]).map((m) => {
+    const done = !!m.completed_at || m.status === 'completed' || m.status === 'done';
+    return { name: m.name, date: String(m.date).slice(0, 10), state: done ? 'done' : String(m.date).slice(0, 10) < t ? 'overdue' : 'upcoming', completed_at: m.completed_at ? String(m.completed_at).slice(0, 10) : null };
+  });
+  const dated = tasks.filter((x) => x.due_date).map((x) => x.due_date.slice(0, 10)).sort();
+  return {
+    project: { id: project.id, name: project.name, status: project.status, start_date: project.start_date?.slice(0, 10) || null, end_date: project.end_date?.slice(0, 10) || null },
+    days_left: project.end_date ? daysBetween(t, project.end_date) : null,
+    schedule_elapsed_percent: elapsedPercent(project.start_date, project.end_date, t),
+    progress_percent: projectProgress(tasks),
+    milestones,
+    tasks_remaining: remaining, tasks_done_last_14_days: doneRecently,
+    projected_finish: projected,
+    projected_after_end: !!(projected && project.end_date && projected > project.end_date.slice(0, 10)),
+    last_task_due: dated.length ? dated[dated.length - 1] : null,
+    next_task_deadlines: tasks.filter((x) => !isDone(x.status) && x.due_date && x.due_date.slice(0, 10) >= t).sort((a, b) => a.due_date.localeCompare(b.due_date)).slice(0, 5).map((x) => ({ id: x.id, name: x.name, due_date: x.due_date.slice(0, 10), priority: x.priority })),
+  };
+}
+
+const ACTION_TEXT: Record<string, string> = {
+  created: 'created', status_changed: 'changed status', assigned: 'reassigned', priority_changed: 'changed priority', progress_updated: 'updated progress',
+  review_submitted: 'submitted for review', review_approved: 'approved', changes_requested: 'requested changes', reopened: 'reopened',
+  assignee_added: 'added a person to', assignee_removed: 'removed a person from', report_updated: 'reported on',
+};
+
+export async function recentActivity(ctx: ApiCtx, scope: AiScope, args: { days?: number; project_id?: string }) {
+  if (args.project_id && !scope.projectIds.includes(args.project_id)) throw new OutOfScope('That project was');
+  const days = Math.min(Math.max(args.days || 7, 1), 31);
+  const since = addDays(today(), -days);
+  const ids = args.project_id ? [args.project_id] : scope.projectIds;
+  if (!ids.length) return { days, since, counts: {}, completed: 0, created: 0, updates: 0, latest: [] };
+  const [act, updates] = await Promise.all([
+    ctx.admin.from('task_activity').select('task_id, project_id, actor_id, action, from_value, to_value, created_at').in('project_id', ids).gte('created_at', `${since}T00:00:00Z`).order('created_at', { ascending: false }).limit(500),
+    ctx.admin.from('project_updates').select('id').in('project_id', ids).gte('created_at', `${since}T00:00:00Z`),
+  ]);
+  const rows = (act.data || []) as any[];
+  const counts: Record<string, number> = {};
+  for (const r of rows) counts[ACTION_TEXT[r.action] || r.action] = (counts[ACTION_TEXT[r.action] || r.action] || 0) + 1;
+  const latest = rows.slice(0, 12);
+  const [tasks, nm, projects] = await Promise.all([
+    latest.length ? ctx.admin.from('tasks').select('id, name, project_id').in('id', [...new Set(latest.map((r) => r.task_id))]) : Promise.resolve({ data: [] }),
+    names(ctx, latest.map((r) => r.actor_id)),
+    projectsIn(ctx, scope),
+  ]);
+  const taskName = new Map(((tasks.data || []) as any[]).map((x) => [x.id, x.name]));
+  const pname = new Map(projects.map((p) => [p.id, p.name]));
+  return {
+    days, since,
+    counts,
+    completed: rows.filter((r) => r.action === 'review_approved' || (r.action === 'status_changed' && r.to_value === 'done')).length,
+    created: rows.filter((r) => r.action === 'created').length,
+    updates: (updates.data || []).length,
+    latest: latest.map((r) => ({
+      when: String(r.created_at).slice(0, 16).replace('T', ' '), who: nm.get(r.actor_id) || 'Someone', action: ACTION_TEXT[r.action] || r.action,
+      task_id: r.task_id, task: taskName.get(r.task_id) || 'a task', project_id: r.project_id, project: pname.get(r.project_id) || 'Project',
+      change: ['status_changed', 'priority_changed', 'progress_updated'].includes(r.action) ? `${r.from_value ?? ''} -> ${r.to_value ?? ''}` : null,
+    })),
+  };
+}
+
+export async function blockingDependencies(ctx: ApiCtx, scope: AiScope, projectId?: string) {
+  if (projectId && !scope.projectIds.includes(projectId)) throw new OutOfScope('That project was');
+  const t = today();
+  const tasks = await tasksIn(ctx, projectId ? [projectId] : scope.projectIds);
+  const byId = new Map(tasks.map((x) => [x.id, x]));
+  const open = tasks.filter((x) => !isDone(x.status));
+  if (!open.length) return { waiting: [], total: 0 };
+  const { data } = await ctx.admin.from('task_dependencies').select('task_id, depends_on_task_id').in('task_id', open.map((x) => x.id));
+  const projects = new Map((await projectsIn(ctx, scope)).map((p) => [p.id, p.name]));
+  const waiting = ((data || []) as any[])
+    .map((d) => ({ task: byId.get(d.task_id), dep: byId.get(d.depends_on_task_id) }))
+    .filter((w) => w.task && w.dep && !isDone(w.dep.status))
+    .map(({ task, dep }) => ({
+      task_id: task.id, task: task.name, project_id: task.project_id, project: projects.get(task.project_id) || 'Project',
+      waiting_on_id: dep.id, waiting_on: dep.name, waiting_on_status: normalizeStatus(dep.status), waiting_on_due: dep.due_date ? dep.due_date.slice(0, 10) : null,
+      late: !!(dep.due_date && dep.due_date.slice(0, 10) < t),
+    }))
+    .sort((a, b) => Number(b.late) - Number(a.late) || String(a.waiting_on_due || '9999').localeCompare(String(b.waiting_on_due || '9999')));
+  return { waiting: waiting.slice(0, MAX_ROWS), total: waiting.length };
 }

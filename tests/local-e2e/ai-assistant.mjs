@@ -79,6 +79,8 @@ async function main() {
   };
   const tWeb = await mk(`AIX website late ${RUN}`, IDS.website, ids.emp2);
   const tPortal = await mk(`AIX portal secret ${RUN}`, IDS.portal, ids.emp2);
+  const { data: wait } = await admin.from('tasks').insert({ name: `AIX waiting ${RUN}`, project_id: IDS.website, status: 'todo', priority: 'medium', created_by: ids.pm }).select('id').single();
+  await admin.from('task_dependencies').insert({ task_id: wait.id, depends_on_task_id: tWeb });
   report.record('SETUP', !!tWeb && !!tPortal, 'an overdue task in Website (pm) and one in Globex Portal (pm2), both on emp2');
 
   report.start('Who can use it');
@@ -130,13 +132,43 @@ async function main() {
     report.record('DB-deadlines', a?.kind === 'direct' && /^Deadlines from/.test(a?.title || ''), a?.title);
   });
 
+  report.start('Phase 2: risks, timeline, activity, dependencies (database answers)');
+  await step('P2-risks', async () => {
+    const a = answerOf(await askAi('pm', 'Which projects are at risk?'));
+    report.record('P2-risks', a?.kind === 'direct' && a?.title === 'Projects at risk' && text(a).includes('Website Redesign (E2E)') && !text(a).includes('Globex Portal (E2E)'), 'risk list with reasons, own projects only');
+    report.record('P2-risks-reason', /overdue high-priority task/.test(text(a)), 'each flag says why');
+    const x = answerOf(await askAi('pm2', 'Is Website Redesign at risk?'));
+    report.record('P2-risks-other', x?.kind === 'refused', "pm2 asking about pm's project: not found");
+  });
+  await step('P2-timeline', async () => {
+    const a = answerOf(await askAi('pm', 'What is the timeline of Website Redesign?'));
+    report.record('P2-timeline', a?.kind === 'direct' && a?.title === 'Timeline: Website Redesign (E2E)' && (a?.calculated || []).some((c) => /projected finish/i.test(c)), (a?.calculated || []).find((c) => /projected/i.test(c)));
+  });
+  await step('P2-activity', async () => {
+    const mine = answerOf(await askAi('pm', 'What changed this week?'));
+    const theirs = answerOf(await askAi('pm2', 'What changed this week?'));
+    // The project column of every listed change must be one of the asker's projects
+    const projectsOf = (a) => (a?.facts || []).filter((b) => b.type === 'table').flatMap((b) => b.rows.map((r) => r[4]?.text)).filter(Boolean);
+    const mineP = projectsOf(mine); const theirsP = projectsOf(theirs);
+    report.record('P2-activity', mine?.kind === 'direct' && mineP.length > 0 && !mineP.includes('Globex Portal (E2E)'), `pm: ${mineP.length} changes, none from pm2's project`);
+    report.record('P2-activity-scoped', theirs?.kind === 'direct' && theirsP.every((n) => n === 'Globex Portal (E2E)'), `pm2: ${theirsP.length} changes, all from their own project`);
+  });
+  await step('P2-deps', async () => {
+    const a = answerOf(await askAi('pm', 'What is blocking Website Redesign?'));
+    report.record('P2-deps', a?.kind === 'direct' && text(a).includes(`AIX waiting ${RUN}`) && /\(late\)/.test(text(a)), 'the waiting task and the late task it waits on');
+    const x = answerOf(await askAi('pm2', 'What is blocking Website Redesign?'));
+    report.record('P2-deps-other', x?.kind === 'refused', 'pm2: not found');
+    const y = answerOf(await askAi('pm2', 'Which tasks are waiting on other tasks?'));
+    report.record('P2-deps-scoped', !text(y).includes(`AIX waiting ${RUN}`), "pm2's list leaves out pm's project");
+  });
+
   report.start('AI answers (fake Groq server)');
   await step('AI-summary', async () => {
     const r = await askAi('pm', 'Summarize Website Redesign (scenario summary)', pmConv);
     const a = answerOf(r);
     report.record('AI-summary', r.status === 200 && a?.kind === 'model' && a?.facts?.length > 0 && a?.analysis?.[0] === 'The project has overdue work.' && a?.recommendations?.length === 1, 'facts from the tools, analysis and recommendations from the model, kept apart');
     const last = seen[seen.length - 1];
-    report.record('AI-tools-offered', (last.tools || []).map((t) => t.function.name).sort().join(',') === 'deadlines,find,overview,person_workload,project_summary,tasks', 'only the six read-only tools are offered');
+    report.record('AI-tools-offered', (last.tools || []).map((t) => t.function.name).sort().join(',') === 'deadlines,dependencies,find,overview,person_workload,project_risks,project_summary,project_timeline,recent_activity,tasks', 'only the ten read-only tools are offered');
     report.record('AI-no-sql', !JSON.stringify(last).toLowerCase().includes('select ') && !JSON.stringify(last).includes('DATABASE_URL'), 'no SQL or connection details sent to the provider');
     const { data: u } = await admin.from('ai_usage').select('kind, provider, input_tokens, output_tokens').eq('user_id', ids.pm).order('created_at', { ascending: false }).limit(1);
     report.record('AI-usage', u?.[0]?.kind === 'model' && u?.[0]?.provider === 'groq' && u?.[0]?.input_tokens > 0, `usage ${u?.[0]?.input_tokens} in / ${u?.[0]?.output_tokens} out`);
@@ -215,7 +247,7 @@ async function main() {
     await browser.close();
   });
 
-  await admin.from('tasks').delete().in('id', [tWeb, tPortal]);
+  await admin.from('tasks').delete().in('id', [tWeb, tPortal, wait.id]);
 }
 
 main()

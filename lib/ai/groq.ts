@@ -4,8 +4,11 @@
  * server on localhost); anything other than Groq or localhost is refused.
  */
 
+import { logger } from '@/lib/debug-logger';
+
 /* eslint-disable @typescript-eslint/no-explicit-any */
 export class ProviderError extends Error {
+  toolUseFailed = false;
   constructor(message: string, public status?: number, public retryAfter?: number) { super(message); }
 }
 
@@ -16,7 +19,7 @@ export function aiConfigured(): boolean {
 }
 
 export function aiModel(): string {
-  return process.env.GROQ_MODEL || 'openai/gpt-oss-20b';
+  return process.env.GROQ_MODEL || 'openai/gpt-oss-120b';
 }
 
 function baseUrl(): string {
@@ -29,21 +32,46 @@ function baseUrl(): string {
 
 export interface ChatResult { message: any; inputTokens: number; outputTokens: number }
 
+/**
+ * One chat completion. On 429 (the free tier's per-minute token limit) it waits once for the time Groq asks for, when
+ * that is at most 15 seconds, and tries again; otherwise the caller shows the data it has and says the AI is busy.
+ */
 export async function groqChat(body: { messages: any[]; tools?: any[]; tool_choice?: 'auto' | 'none'; max_tokens?: number }): Promise<ChatResult> {
+  try {
+    return await groqOnce(body);
+  } catch (e) {
+    if (e instanceof ProviderError && e.toolUseFailed) return groqOnce(body);
+    if (e instanceof ProviderError && e.status === 429 && e.retryAfter != null && e.retryAfter <= 15) {
+      await new Promise((resolve) => setTimeout(resolve, Math.max(1, e.retryAfter!) * 1000));
+      return groqOnce(body);
+    }
+    throw e;
+  }
+}
+
+async function groqOnce(body: { messages: any[]; tools?: any[]; tool_choice?: 'auto' | 'none'; max_tokens?: number }): Promise<ChatResult> {
   let res: Response;
   try {
     res = await fetch(`${baseUrl()}/chat/completions`, {
       method: 'POST',
       headers: { authorization: `Bearer ${process.env.GROQ_API_KEY}`, 'content-type': 'application/json' },
-      body: JSON.stringify({ model: aiModel(), temperature: 0.2, ...body }),
+      // gpt-oss models think before answering; low effort keeps output tokens for the answer itself
+      body: JSON.stringify({ model: aiModel(), temperature: 0.2, ...(aiModel().startsWith('openai/gpt-oss') ? { reasoning_effort: 'low', include_reasoning: false } : {}), ...body }),
       signal: AbortSignal.timeout(Number(process.env.AI_TIMEOUT_MS) || 20000),
     });
   } catch (e) {
-    throw new ProviderError(`AI provider unreachable: ${(e as Error).message}`);
+    const err = e as Error & { cause?: { code?: string; message?: string } };
+    logger.error('AI provider unreachable', { error: err.message, cause: err.cause?.code || err.cause?.message });
+    throw new ProviderError(`AI provider unreachable: ${err.message}`);
   }
   if (!res.ok) {
+    const detail = await res.text().catch(() => '');
+    logger.error('AI provider error', { status: res.status, detail: detail.slice(0, 300) });
     const retry = Number(res.headers.get('retry-after'));
-    throw new ProviderError(`AI provider answered ${res.status}`, res.status, Number.isFinite(retry) ? retry : undefined);
+    const err = new ProviderError(`AI provider answered ${res.status}`, res.status, Number.isFinite(retry) ? retry : undefined);
+    // Groq refuses a tool call the model wrote wrongly with 400 tool_use_failed: worth one more try
+    err.toolUseFailed = res.status === 400 && detail.includes('tool_use_failed');
+    throw err;
   }
   const json: any = await res.json();
   return {

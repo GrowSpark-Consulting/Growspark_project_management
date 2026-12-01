@@ -7,13 +7,13 @@
 import type { TaskFilter } from '@/lib/ai/insights';
 
 export type Route = {
-  tool: 'tasks' | 'deadlines' | 'overview' | 'project_summary' | 'person_workload';
+  tool: 'tasks' | 'deadlines' | 'overview' | 'project_summary' | 'person_workload' | 'project_risks' | 'project_timeline' | 'recent_activity' | 'dependencies';
   args: Record<string, unknown>;
   /** A name to resolve with `find` before running the tool */
   target?: { name: string; kind: 'project' | 'person' | 'any' };
 };
 
-const AI_WORDS = /\b(why|who|should|recommend|suggest|advice|advise|summar\w*|explain|compare|comparison|focus|bottleneck\w*|attention|intervene|intervention|prioriti[sz]\w*|top priorities|improve|plan|forecast|predict|may miss|on track|risks? (in|of|for)|biggest|most|least|what changed|happen\w*|report|overloaded|distribution|available for|employees?|team members?)\b/;
+const AI_WORDS = /\b(why|who|should|recommend|suggest|advice|advise|summar\w*|explain|compare|comparison|focus|bottleneck\w*|attention|intervene|intervention|prioriti[sz]\w*|top priorities|improve|plan|forecast|predict|may miss|on track|biggest|most|least|report|overloaded|distribution|available for|employees?|team members?)\b/;
 const PRONOUNS = /\b(it|its|them|they|those|these|this project|that project|this task|that task|him|her|their)\b/;
 
 const TASK_FILTERS: Array<[RegExp, TaskFilter]> = [
@@ -69,9 +69,36 @@ export function routeQuestion(message: string): Route | null {
     return { tool: 'deadlines', args: { days } };
   }
 
-  // Counts and organisation overview; projects at risk / overdue / delayed (rule-based, with reasons)
+  const named = (m: RegExpMatchArray | null) => (m ? cleanName(m[1]) : '');
+  const projectRef = /\b(?:in|of|for|on) (?:the )?(?:project )?([a-z0-9][\w &.'-]{1,60})$/;
+
+  // Risks: one project, or every project in scope (rule-based, each flag with its reason)
+  if (/\b(risks?|risky|at risk|delayed|behind schedule|behind)\b/.test(q)) {
+    const one = q.match(/\b(?:risks?|risky) (?:of|in|for) (?:the )?(?:project )?([a-z0-9][\w &.'-]{1,60})$/) || q.match(/^is (?:the )?(?:project )?([a-z0-9][\w &.'-]{1,60}) (?:at risk|risky|delayed|behind schedule|behind)$/);
+    if (one) return { tool: 'project_risks', args: {}, target: { name: named(one), kind: 'project' } };
+    if (mentionsProjects || /\bat risk\b/.test(q)) return { tool: 'project_risks', args: {} };
+  }
+
+  // What changed / recent activity
+  if (/\b(what changed|what has changed|what happened|recent activity|activity|changes)\b/.test(q)) {
+    const n = q.match(/last (\d{1,2}) days/);
+    const days = n ? Number(n[1]) : /\b(today|yesterday)\b/.test(q) ? 1 : /\bmonth\b/.test(q) ? 30 : 7;
+    const ref = q.replace(/\s+(in|during|over) the last \d{1,2} days$|\s+(this|last) (week|month)$|\s+today$|\s+yesterday$/, '').match(projectRef);
+    const name = named(ref);
+    if (name && !/^(the last|last|this|today|yesterday|\d)/.test(name)) return { tool: 'recent_activity', args: { days }, target: { name, kind: 'project' } };
+    return { tool: 'recent_activity', args: { days } };
+  }
+
+  // What is blocking what
+  if (/\b(blocking|blocked by|dependenc\w*|waiting on|depends on)\b/.test(q)) {
+    const name = named(q.match(projectRef) || q.match(/\bblocking (?:the )?(?:project )?([a-z0-9][\w &.'-]{1,60})$/));
+    if (name && !/^(progress|project progress|tasks?|work|other tasks?|another task|each other)$/.test(name)) return { tool: 'dependencies', args: {}, target: { name, kind: 'project' } };
+    return { tool: 'dependencies', args: {} };
+  }
+
+  // Counts and organisation overview
   if (/\bhow many\b.*\bprojects?\b|\b(overview|organi[sz]ation[- ]wide|company[- ]wide)\b|\bcompletion rate\b|\bactive projects\b/.test(q)
-    || (mentionsProjects && /\b(at risk|overdue|delayed|behind|late)\b/.test(q))) {
+    || (mentionsProjects && /\b(overdue|late)\b/.test(q))) {
     return { tool: 'overview', args: {} };
   }
 
@@ -79,8 +106,12 @@ export function routeQuestion(message: string): Route | null {
   const workload = q.match(/\b(?:workload|capacity|how busy is|load) (?:of |for )?([a-z][\w .'-]{1,60})$/) || q.match(/\b([a-z][\w .'-]{1,40})'s (?:current )?(?:workload|capacity)\b/);
   if (workload) return { tool: 'person_workload', args: {}, target: { name: cleanName(workload[1]), kind: 'person' } };
 
-  // One project's status, progress or milestones
-  const status = q.match(/\b(?:status|progress|completion|timeline|milestones|how far along) (?:of |is |for |in )?(?:the )?(?:project )?([a-z0-9][\w &.'-]{1,60})$/) || q.match(/^how is (?:the )?(?:project )?([a-z0-9][\w &.'-]{1,60}) (?:doing|going)$/);
+  // One project's timeline, milestones or expected completion
+  const timeline = q.match(/\b(?:timeline|milestones|schedule|expected completion(?: date)?|completion date|next milestone) (?:of |for |in )?(?:the )?(?:project )?([a-z0-9][\w &.'-]{1,60})$/) || q.match(/^when (?:will|does) (?:the )?(?:project )?([a-z0-9][\w &.'-]{1,60}) (?:finish|end|be done|complete)$/);
+  if (timeline) return { tool: 'project_timeline', args: {}, target: { name: cleanName(timeline[1]), kind: 'project' } };
+
+  // One project's status or progress
+  const status = q.match(/\b(?:status|progress|completion|how far along) (?:of |is |for |in )?(?:the )?(?:project )?([a-z0-9][\w &.'-]{1,60})$/) || q.match(/^how is (?:the )?(?:project )?([a-z0-9][\w &.'-]{1,60}) (?:doing|going)$/);
   if (status) return { tool: 'project_summary', args: {}, target: { name: cleanName(status[1]), kind: 'project' } };
 
   return null;

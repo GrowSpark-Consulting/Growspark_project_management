@@ -6,7 +6,7 @@
  */
 import { z } from 'zod';
 import type { ApiCtx } from '@/lib/api/context';
-import { find, projectSummary, taskList, deadlines, overview, personWorkload, TASK_FILTERS, type AiScope } from '@/lib/ai/insights';
+import { find, projectSummary, taskList, deadlines, overview, personWorkload, projectRisks, projectTimeline, recentActivity, blockingDependencies, TASK_FILTERS, type AiScope } from '@/lib/ai/insights';
 import type { Block, Entity, ToolOutput } from '@/lib/ai/types';
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
@@ -45,7 +45,7 @@ type ToolDef = {
 export const TOOLS: ToolDef[] = [
   {
     name: 'find',
-    description: 'Look up projects, people and tasks by name among those the user can see. Use it to turn a name into an id.',
+    description: 'Find projects, people and tasks by name (returns ids).',
     parameters: { type: 'object', properties: { query: { type: 'string', description: 'A project, person or task name' } }, required: ['query'] },
     args: z.object({ query: z.string().trim().min(1).max(100) }),
     run: async (ctx, scope, a) => {
@@ -60,7 +60,7 @@ export const TOOLS: ToolDef[] = [
   },
   {
     name: 'project_summary',
-    description: 'Status, progress, schedule, task counts, overdue tasks, milestones, open risks, team size and hours of one project.',
+    description: "One project's status, progress, dates, task counts, overdue tasks, milestones, risks, team and hours.",
     parameters: { type: 'object', properties: { project_id: { type: 'string' } }, required: ['project_id'] },
     args: z.object({ project_id: uuid }),
     run: async (ctx, scope, a) => {
@@ -89,7 +89,7 @@ export const TOOLS: ToolDef[] = [
   },
   {
     name: 'tasks',
-    description: 'Open tasks matching a filter, optionally for one project or one person: overdue, due_today, due_week, blocked, in_progress, unassigned, awaiting_review, stale (no update for 7 days), high_priority, open.',
+    description: 'Open tasks by filter, optionally for one project or person.',
     parameters: { type: 'object', properties: { filter: { type: 'string', enum: [...TASK_FILTERS] }, project_id: { type: 'string' }, person_id: { type: 'string' } }, required: ['filter'] },
     args: z.object({ filter: z.enum(TASK_FILTERS), project_id: uuid.optional(), person_id: uuid.optional() }),
     run: async (ctx, scope, a) => {
@@ -102,7 +102,7 @@ export const TOOLS: ToolDef[] = [
   },
   {
     name: 'deadlines',
-    description: 'Task, milestone and project deadlines from today for the next N days (default 7, at most 90), optionally for one project.',
+    description: 'Task, milestone and project deadlines in the next N days (default 7).',
     parameters: { type: 'object', properties: { days: { type: 'integer', minimum: 1, maximum: 90 }, project_id: { type: 'string' } } },
     args: z.object({ days: z.number().int().min(1).max(90).optional(), project_id: uuid.optional() }),
     run: async (ctx, scope, a) => {
@@ -121,7 +121,7 @@ export const TOOLS: ToolDef[] = [
   },
   {
     name: 'overview',
-    description: 'Counts of projects and tasks in the user\'s scope (organisation-wide for super admins), the completion rate, and projects at risk with the reasons.',
+    description: 'Project and task counts, completion rate and at-risk projects in scope.',
     parameters: { type: 'object', properties: {} },
     args: z.object({}).passthrough(),
     run: async (ctx, scope) => {
@@ -140,7 +140,7 @@ export const TOOLS: ToolDef[] = [
   },
   {
     name: 'person_workload',
-    description: 'One person\'s workload within the user\'s projects: open, overdue and in-review tasks, estimates, hours logged this week, availability, next deadlines.',
+    description: "One person's open, overdue and review tasks, estimates, hours this week and availability.",
     parameters: { type: 'object', properties: { person_id: { type: 'string' } }, required: ['person_id'] },
     args: z.object({ person_id: uuid }),
     run: async (ctx, scope, a) => {
@@ -158,6 +158,87 @@ export const TOOLS: ToolDef[] = [
       if (d.next_due.length) facts.push(taskTable(d.next_due.map((x: any) => ({ ...x, priority: '', assignees: [d.person.name] })), entities));
       const calculated = d.available_hours_this_week > 0 ? [`Week used: ${Math.round((d.hours_logged_this_week / d.available_hours_this_week) * 100)}% of available hours`] : [];
       return { title: `Workload: ${d.person.name}`, data: d, facts, calculated, entities };
+    },
+  },
+  {
+    name: 'project_risks',
+    description: 'Projects at risk with the reasons (rule-based); one project when project_id is given, else every project in scope.',
+    parameters: { type: 'object', properties: { project_id: { type: 'string' } } },
+    args: z.object({ project_id: uuid.optional() }),
+    run: async (ctx, scope, a) => {
+      const d = await projectRisks(ctx, scope, a.project_id);
+      const entities: Entity[] = d.projects.map((p) => ({ type: 'project' as const, id: p.id, label: p.name, href: projectLink(p.id) }));
+      const facts: Block[] = d.projects.length
+        ? [{ type: 'table', columns: ['Project', 'Risk', 'Progress', 'Why'], rows: d.projects.map((p) => [{ text: p.name, href: projectLink(p.id) }, { text: p.level === 'none' ? 'No risk flags' : p.level }, { text: `${p.progress_percent}%` }, { text: p.reasons.join('; ') || 'No rule fired' }]) }]
+        : [{ type: 'list', items: ['No project matches any risk rule.'] }];
+      return { title: a.project_id ? `Risks: ${d.projects[0]?.name || 'project'}` : 'Projects at risk', data: d, facts, calculated: [`${d.at_risk} of ${d.checked} open project${d.checked === 1 ? '' : 's'} flagged by the risk rules`], entities };
+    },
+  },
+  {
+    name: 'project_timeline',
+    description: "One project's dates, milestones (done, overdue, upcoming), next task deadlines and a projected finish from the last 14 days' pace.",
+    parameters: { type: 'object', properties: { project_id: { type: 'string' } }, required: ['project_id'] },
+    args: z.object({ project_id: uuid }),
+    run: async (ctx, scope, a) => {
+      const d = await projectTimeline(ctx, scope, a.project_id);
+      const entities: Entity[] = [{ type: 'project', id: d.project.id, label: d.project.name, href: projectLink(d.project.id) }];
+      const facts: Block[] = [{
+        type: 'stats', items: [
+          { label: 'Dates', value: `${d.project.start_date || '?'} to ${d.project.end_date || '?'}` },
+          { label: 'Tasks left', value: `${d.tasks_remaining} (${d.tasks_done_last_14_days} completed in the last 14 days)` },
+          { label: 'Last task due', value: d.last_task_due || 'No task due dates' },
+        ],
+      }];
+      if (d.milestones.length) facts.push({ type: 'table', columns: ['Milestone', 'Date', 'State'], rows: d.milestones.map((m: any) => [{ text: m.name }, { text: m.date }, { text: m.state === 'done' ? `Done${m.completed_at ? ` ${m.completed_at}` : ''}` : m.state === 'overdue' ? 'Overdue' : 'Upcoming' }]) });
+      if (d.next_task_deadlines.length) {
+        for (const x of d.next_task_deadlines) entities.push({ type: 'task', id: x.id, label: x.name, href: taskLink(d.project.id, x.id) });
+        facts.push({ type: 'table', columns: ['Next task deadlines', 'Due', 'Priority'], rows: d.next_task_deadlines.map((x: any) => [{ text: x.name, href: taskLink(d.project.id, x.id) }, { text: x.due_date }, { text: x.priority || '-' }]) });
+      }
+      const calculated = [`Progress: ${d.progress_percent}% of top-level tasks done`];
+      if (d.schedule_elapsed_percent != null) calculated.push(`Schedule elapsed: ${d.schedule_elapsed_percent}%`);
+      if (d.days_left != null) calculated.push(d.days_left >= 0 ? `${d.days_left} days until the end date` : `${-d.days_left} days past the end date`);
+      calculated.push(d.projected_finish
+        ? `Projected finish at the last 14 days' pace: ${d.projected_finish}${d.projected_after_end ? ' (after the end date)' : ''}`
+        : 'No projected finish: no tasks were completed in the last 14 days');
+      return { title: `Timeline: ${d.project.name}`, data: d, facts, calculated, entities };
+    },
+  },
+  {
+    name: 'recent_activity',
+    description: 'What changed in the last N days (default 7, at most 31): task activity counts and the latest changes, optionally for one project.',
+    parameters: { type: 'object', properties: { days: { type: 'integer', minimum: 1, maximum: 31 }, project_id: { type: 'string' } } },
+    args: z.object({ days: z.number().int().min(1).max(31).optional(), project_id: uuid.optional() }),
+    run: async (ctx, scope, a) => {
+      const d = await recentActivity(ctx, scope, a);
+      const entities: Entity[] = [];
+      const facts: Block[] = [{ type: 'stats', items: [
+        { label: 'Tasks created', value: String(d.created) }, { label: 'Tasks approved or done', value: String(d.completed) },
+        { label: 'Project updates posted', value: String(d.updates) },
+        { label: 'All changes', value: Object.entries(d.counts).map(([k, v]) => `${k}: ${v}`).join('; ') || 'None' },
+      ] }];
+      if (d.latest.length) {
+        for (const r of d.latest) entities.push({ type: 'task', id: r.task_id, label: r.task, href: taskLink(r.project_id, r.task_id) });
+        facts.push({ type: 'table', columns: ['When', 'Who', 'What', 'Task', 'Project'], rows: d.latest.map((r: any) => [{ text: r.when }, { text: r.who }, { text: r.change ? `${r.action} (${r.change})` : r.action }, { text: r.task, href: taskLink(r.project_id, r.task_id) }, { text: r.project, href: projectLink(r.project_id) }]) });
+      }
+      return { title: `What changed since ${d.since}`, data: d, facts, calculated: [], entities };
+    },
+  },
+  {
+    name: 'dependencies',
+    description: 'Open tasks waiting on other unfinished tasks (late ones first), optionally for one project.',
+    parameters: { type: 'object', properties: { project_id: { type: 'string' } } },
+    args: z.object({ project_id: uuid.optional() }),
+    run: async (ctx, scope, a) => {
+      const d = await blockingDependencies(ctx, scope, a.project_id);
+      const entities: Entity[] = [];
+      for (const w of d.waiting) {
+        entities.push({ type: 'task', id: w.task_id, label: w.task, href: taskLink(w.project_id, w.task_id) });
+        entities.push({ type: 'task', id: w.waiting_on_id, label: w.waiting_on, href: taskLink(w.project_id, w.waiting_on_id) });
+      }
+      const facts: Block[] = d.waiting.length
+        ? [{ type: 'table', columns: ['Task', 'Waiting on', 'Its status', 'Its due date', 'Project'], rows: d.waiting.map((w: any) => [{ text: w.task, href: taskLink(w.project_id, w.task_id) }, { text: w.waiting_on, href: taskLink(w.project_id, w.waiting_on_id) }, { text: STATUS[w.waiting_on_status] || w.waiting_on_status }, { text: `${w.waiting_on_due || '-'}${w.late ? ' (late)' : ''}` }, { text: w.project, href: projectLink(w.project_id) }]) }]
+        : [{ type: 'list', items: ['No open task is waiting on an unfinished task.'] }];
+      return { title: 'Tasks waiting on other tasks', data: d, facts, calculated: [`${d.total} waiting, ${d.waiting.filter((w: any) => w.late).length} of those shown on a late task`], entities };
     },
   },
 ];

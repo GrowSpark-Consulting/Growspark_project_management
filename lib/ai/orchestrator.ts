@@ -59,10 +59,23 @@ function mergeEntities(list: Entity[]): Entity[] {
   return [...seen.values()].slice(0, 30);
 }
 
+/** Tool data for the model: no empty values, ids kept only where the model may pass them on, capped at 3,500 chars. */
+function compact(data: unknown): string {
+  const json = JSON.stringify(data, (key, value) => {
+    if (value === null || value === '' || (Array.isArray(value) && value.length === 0)) return undefined;
+    if (['href', 'project_id', 'waiting_on_id', 'task_id'].includes(key)) return undefined;
+    return value;
+  });
+  return (json || '{}').slice(0, 3500);
+}
+
 /** The model's final reply as { analysis, recommendations }; prose is kept as analysis. */
 function parseFinal(content: string): { analysis: string[]; recommendations: string[] } {
   const text = (content || '').trim();
-  const clean = (v: unknown) => (Array.isArray(v) ? v : []).map((s) => String(s).replace(/<[^>]*>/g, '').trim()).filter(Boolean).slice(0, 6).map((s) => s.slice(0, 500));
+  // One short sentence per item: long items are split at sentence ends; HTML is removed
+  const clean = (v: unknown) => (Array.isArray(v) ? v : [])
+    .flatMap((s) => String(s).replace(/<[^>]*>/g, '').split(/(?<=[.!?])\s+(?=[A-Z])/))
+    .map((s) => s.trim()).filter(Boolean).slice(0, 6).map((s) => (s.length > 300 ? `${s.slice(0, 297)}...` : s));
   const json = text.match(/\{[\s\S]*\}/);
   if (json) {
     try {
@@ -82,7 +95,8 @@ function systemPrompt(ctx: ApiCtx, scope: AiScope, remembered: Entity[]): string
     `- If the tools do not return enough data, answer exactly: "${NO_DATA}"`,
     '- A tool answering "not found" means the user cannot see it: say you could not find it among their projects; never guess.',
     '- The app shows the tool results to the user as the facts, so do not repeat tables.',
-    '- Reply with JSON only: {"analysis": ["..."], "recommendations": ["..."]}. analysis = your short interpretation of the data; recommendations = concrete next steps based only on the data. At most 5 short sentences each; use [] when not applicable. Refer to projects, tasks and people by name, never by id.',
+    '- Do not claim causes or links between items that the data does not show.',
+    '- Reply with JSON only: {"analysis": ["..."], "recommendations": ["..."]}. analysis = your interpretation of the data; recommendations = concrete next steps based only on the data. Each item is ONE sentence of at most 30 words; at most 4 items each; [] when not applicable. Use names, never ids.',
     remembered.length ? `Discussed earlier in this conversation (use these ids for "it", "them", "this project"): ${remembered.map((e) => `${e.type} "${e.label}" id=${e.id}`).join('; ')}` : 'Nothing was discussed earlier in this conversation.',
     scope.projectIds.length ? '' : 'The user has no projects in scope.',
   ].filter(Boolean).join('\n');
@@ -147,7 +161,7 @@ export async function ask(ctx: ApiCtx, input: { conversationId?: string | null; 
         }
       }
       if (!answer) {
-        const tool = routed.tool === 'project_summary' && !args.project_id ? null : routed.tool;
+        const tool = ['project_summary', 'project_timeline'].includes(routed.tool) && !args.project_id ? null : routed.tool;
         const result = tool ? await runTool(ctx, scope, tool, args) : { error: 'No project given' };
         toolsRun.push({ name: routed.tool, args });
         if (result.output) {
@@ -169,7 +183,7 @@ export async function ask(ctx: ApiCtx, input: { conversationId?: string | null; 
       const facts: Block[] = []; const calculated: string[] = []; let entities: Entity[] = []; const titles: string[] = [];
       const messages: any[] = [
         { role: 'system', content: systemPrompt(ctx, scope, remembered) },
-        ...history.map((m) => ({ role: m.role, content: String(m.content).slice(0, 600) })),
+        ...history.slice(-4).map((m) => ({ role: m.role, content: String(m.content).slice(0, 400) })),
         { role: 'user', content: message },
       ];
       let final = ''; let failed = false;
@@ -190,12 +204,24 @@ export async function ask(ctx: ApiCtx, input: { conversationId?: string | null; 
               if (call.function?.name !== 'find') { facts.push(...result.output.facts); calculated.push(...result.output.calculated); titles.push(result.output.title); }
               entities = entities.concat(result.output.entities);
             }
-            messages.push({ role: 'tool', tool_call_id: call.id, content: JSON.stringify(result.output ? result.output.data : { error: result.error }).slice(0, 6000) });
+            messages.push({ role: 'tool', tool_call_id: call.id, content: compact(result.output ? result.output.data : { error: result.error }) });
           }
         }
       } catch (e) {
         if (!(e instanceof ProviderError)) throw e;
-        failed = true; usage.status = `provider_${e.status || 'error'}`;
+        // The model kept writing a broken tool call: answer from the data already collected, without tools
+        if (e.toolUseFailed && facts.length) {
+          try {
+            const res = await groqChat({ messages: [...messages, { role: 'user', content: 'Answer now from the data above, as the JSON described.' }], max_tokens: LIMITS.outputTokens() });
+            usage.input += res.inputTokens; usage.output += res.outputTokens;
+            final = String(res.message?.content || '');
+          } catch (e2) {
+            if (!(e2 instanceof ProviderError)) throw e2;
+            failed = true; usage.status = `provider_${e2.status || 'error'}`;
+          }
+        } else {
+          failed = true; usage.status = `provider_${e.status || 'error'}`;
+        }
       }
       const parsed = failed ? { analysis: [], recommendations: [] } : parseFinal(final);
       answer = {
