@@ -37,6 +37,7 @@ import {
   Inbox,
   LayoutTemplate,
   FileBarChart,
+  Bot,
 } from 'lucide-react';
 import { isManagerProfile, profilePermissions } from '@/lib/portal';
 
@@ -187,6 +188,12 @@ const adminMenuItems: AdminMenuItem[] = [
     name: 'Company Settings',
     href: '/admin/settings',
     icon: Settings,
+    anyPermission: [], // superadmin only (superadmins see every admin item)
+  },
+  {
+    name: 'AI Usage',
+    href: '/admin/ai-usage',
+    icon: Bot,
     anyPermission: [], // superadmin only (superadmins see every admin item)
   },
   {

@@ -27,13 +27,13 @@ const fake = http.createServer((req, res) => {
   req.on('data', (c) => { raw += c; });
   req.on('end', () => {
     const body = JSON.parse(raw || '{}');
-    seen.push(body);
+    seen.push({ ...body, at: Date.now() });
     const msgs = body.messages || [];
     const user = [...msgs].reverse().find((m) => m.role === 'user')?.content || '';
     const scenario = (user.match(/scenario (\w+)/) || [])[1] || 'none';
     const toolMsgs = msgs.filter((m) => m.role === 'tool');
-    const reply = (message, status = 200) => {
-      res.writeHead(status, { 'content-type': 'application/json' });
+    const reply = (message, status = 200, headers = {}) => {
+      res.writeHead(status, { 'content-type': 'application/json', ...headers });
       res.end(JSON.stringify(status === 200 ? { choices: [{ message }], usage: { prompt_tokens: 900, completion_tokens: 120 } } : { error: { message: 'rate limited' } }));
     };
     const toolCall = (name, args) => reply({ role: 'assistant', content: '', tool_calls: [{ id: `call_${seen.length}`, type: 'function', function: { name, arguments: JSON.stringify(args) } }] });
@@ -52,6 +52,11 @@ const fake = http.createServer((req, res) => {
     if (scenario === 'badargs') {
       if (toolMsgs.length === 0) return toolCall('tasks', { filter: 'drop table tasks; --' });
       return final({ analysis: ['Done.'], recommendations: [] });
+    }
+    if (scenario === 'pace') {
+      // Groq says almost no tokens are left in this minute, resetting in 2 s: the next call must wait
+      if (toolMsgs.length === 0) return reply({ role: 'assistant', content: '', tool_calls: [{ id: 'call_pace', type: 'function', function: { name: 'overview', arguments: '{}' } }] }, 200, { 'x-ratelimit-remaining-tokens': '10', 'x-ratelimit-reset-tokens': '2s', 'x-ratelimit-limit-tokens': '8000', 'x-ratelimit-limit-requests': '1000', 'x-ratelimit-remaining-requests': '990' });
+      return final({ analysis: ['Paced.'], recommendations: [] });
     }
     if (scenario === 'teamsum') {
       if (toolMsgs.length === 0) return toolCall('manager_summary', {});
@@ -200,7 +205,9 @@ async function main() {
     const a = answerOf(r);
     report.record('AI-summary', r.status === 200 && a?.kind === 'model' && a?.facts?.length > 0 && a?.analysis?.[0] === 'The project has overdue work.' && a?.recommendations?.length === 1, 'facts from the tools, analysis and recommendations from the model, kept apart');
     const last = seen[seen.length - 1];
-    report.record('AI-tools-offered', (last.tools || []).map((t) => t.function.name).sort().join(',') === 'deadlines,department_workload,dependencies,find,manager_summary,overview,performance,person_workload,project_risks,project_summary,project_timeline,recent_activity,tasks,team_workload', 'only the 14 read-only tools are offered');
+    const ALL = ['deadlines', 'department_workload', 'dependencies', 'find', 'manager_summary', 'overview', 'performance', 'person_workload', 'project_risks', 'project_summary', 'project_timeline', 'recent_activity', 'tasks', 'team_workload'];
+    const offered = (last.tools || []).map((t) => t.function.name);
+    report.record('AI-tools-offered', offered.every((n) => ALL.includes(n)) && offered.includes('find') && offered.includes('project_summary') && offered.length < ALL.length, `only read-only tools that fit the question: ${offered.length} of ${ALL.length}`);
     report.record('AI-no-sql', !JSON.stringify(last).toLowerCase().includes('select ') && !JSON.stringify(last).includes('DATABASE_URL'), 'no SQL or connection details sent to the provider');
     const { data: u } = await admin.from('ai_usage').select('kind, provider, input_tokens, output_tokens').eq('user_id', ids.pm).order('created_at', { ascending: false }).limit(1);
     report.record('AI-usage', u?.[0]?.kind === 'model' && u?.[0]?.provider === 'groq' && u?.[0]?.input_tokens > 0, `usage ${u?.[0]?.input_tokens} in / ${u?.[0]?.output_tokens} out`);
@@ -208,6 +215,8 @@ async function main() {
   await step('AI-teamsum', async () => {
     const a = answerOf(await askAi('pm', 'Summarize my team (scenario teamsum)'));
     report.record('AI-teamsum', a?.kind === 'model' && JSON.stringify(a?.facts || []).includes('Waiting for review') && a?.analysis?.[0] === 'The team has overdue work.', 'manager summary facts plus the AI analysis');
+    const teamTools = (seen[seen.length - 1].tools || []).map((t) => t.function.name);
+    report.record('AI-teamsum-tools', teamTools.includes('manager_summary') && teamTools.includes('team_workload'), `team question gets the team tools (${teamTools.length})`);
   });
   await step('AI-followup', async () => {
     const r = await askAi('pm', 'Which tasks are delaying it? (scenario followup)', pmConv);
@@ -233,6 +242,28 @@ async function main() {
   await step('AI-nodata', async () => {
     const a = answerOf(await askAi('pm', 'Should we hire more people? (scenario nodata)'));
     report.record('AI-nodata', a?.notice === "I don't have enough data to answer this accurately.", a?.notice);
+  });
+
+  report.start('Phase 4: pacing, cache, usage page');
+  await step('P4-pace', async () => {
+    const before = seen.length;
+    const r = await askAi('pm', 'Explain the overview (scenario pace)');
+    const calls = seen.slice(before);
+    const gap = calls.length >= 2 ? calls[1].at - calls[0].at : 0;
+    report.record('P4-pace', r.status === 200 && gap >= 1800, `waited ${gap} ms for the token limit to reset instead of being refused`);
+  });
+  await step('P4-cache', async () => {
+    await askAi('superadmin', 'What tasks are due this week?');
+    await askAi('superadmin', 'What tasks are due this week?');
+    const { data: u } = await admin.from('ai_usage').select('status').eq('user_id', ids.superadmin).order('created_at', { ascending: false }).limit(1);
+    report.record('P4-cache', u?.[0]?.status === 'cached', 'the same question again within 2 minutes is answered from the per-user cache');
+  });
+  await step('P4-usage', async () => {
+    const r = await api('superadmin', 'GET', '/api/ai/usage?days=7');
+    const d = payload(r);
+    report.record('P4-usage', r.status === 200 && Array.isArray(d?.per_day) && d.per_day.length === 7 && d.totals.direct > 0 && d.provider?.name === 'groq', `per day, totals (${d?.totals?.direct} database, ${d?.totals?.model} AI), provider ${d?.provider?.model}`);
+    report.record('P4-usage-groq', d?.provider?.reported?.tokensPerMinute === 8000, 'shows the limits Groq last reported');
+    report.status('P4-usage-manager', await api('pm', 'GET', '/api/ai/usage'), 403, 'managers cannot see organisation usage');
   });
 
   report.start('Limits');

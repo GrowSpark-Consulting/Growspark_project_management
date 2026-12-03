@@ -14,6 +14,7 @@ import { TOOL_BY_NAME, toolSchemas } from '@/lib/ai/tools';
 import { routeQuestion } from '@/lib/ai/router';
 import { groqChat, aiConfigured, aiModel, ProviderError } from '@/lib/ai/groq';
 import type { AiAnswer, Block, Entity, ToolOutput } from '@/lib/ai/types';
+import { cacheGet, cacheKey, cacheSet } from '@/lib/ai/cache';
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 const num = (name: string, fallback: number) => Number(process.env[name]) || fallback;
@@ -59,6 +60,27 @@ function mergeEntities(list: Entity[]): Entity[] {
   return [...seen.values()].slice(0, 30);
 }
 
+/**
+ * Only the tools that fit the question are offered to the model: the tool list is sent on every call and was the
+ * largest part of each request. Questions that match no group get the full list.
+ */
+const TOOL_GROUPS: Array<[RegExp, string[]]> = [
+  [/\b(team|people|person|employee|member|overload|capacity|workload|available|busy|perform|complet|department|who)\w*/, ['team_workload', 'department_workload', 'person_workload', 'performance', 'manager_summary']],
+  [/\b(risk|delay|late|behind|track|block|depend|milestone|timeline|schedule|deadline|due|finish|overdue)\w*/, ['project_risks', 'project_timeline', 'dependencies', 'deadlines', 'tasks', 'project_summary']],
+  [/\b(summar|overview|focus|priorit|attention|today|week|report|status|progress|happening)\w*/, ['manager_summary', 'overview', 'project_summary', 'tasks', 'deadlines']],
+  [/\b(change|happen|activity|update|recent)\w*/, ['recent_activity']],
+];
+function toolsFor(message: string, remembered: Entity[]) {
+  const q = message.toLowerCase();
+  const names = new Set<string>(['find']);
+  let matched = false;
+  for (const [re, list] of TOOL_GROUPS) if (re.test(q)) { matched = true; list.forEach((n) => names.add(n)); }
+  if (remembered.some((e) => e.type === 'project')) { names.add('project_summary'); names.add('tasks'); }
+  if (remembered.some((e) => e.type === 'person')) names.add('person_workload');
+  const all = toolSchemas();
+  return matched ? all.filter((t) => names.has(t.function.name)) : all;
+}
+
 /** Tool data for the model: no empty values, ids kept only where the model may pass them on, capped at 3,500 chars. */
 function compact(data: unknown): string {
   const json = JSON.stringify(data, (key, value) => {
@@ -102,13 +124,19 @@ function systemPrompt(ctx: ApiCtx, scope: AiScope, remembered: Entity[]): string
   ].filter(Boolean).join('\n');
 }
 
-async function runTool(ctx: ApiCtx, scope: AiScope, name: string, rawArgs: unknown): Promise<{ output?: ToolOutput; error?: string }> {
+async function runTool(ctx: ApiCtx, scope: AiScope, name: string, rawArgs: unknown, cached?: { hit: boolean }): Promise<{ output?: ToolOutput; error?: string }> {
   const tool = TOOL_BY_NAME.get(name);
   if (!tool) return { error: `Unknown tool ${name}` };
   const parsed = tool.args.safeParse(rawArgs ?? {});
   if (!parsed.success) return { error: 'Invalid arguments' };
+  // Per-user cache (2 minutes): the same tool with the same arguments for the same person
+  const key = cacheKey(ctx.userId, name, parsed.data);
+  const hit = cacheGet<ToolOutput>(key);
+  if (hit) { if (cached) cached.hit = true; return { output: hit }; }
   try {
-    return { output: await tool.run(ctx, scope, parsed.data) };
+    const output = await tool.run(ctx, scope, parsed.data);
+    cacheSet(key, output);
+    return { output };
   } catch (e) {
     if (e instanceof OutOfScope) return { error: 'Not found among the projects and people this user can see' };
     throw e;
@@ -162,7 +190,9 @@ export async function ask(ctx: ApiCtx, input: { conversationId?: string | null; 
       }
       if (!answer) {
         const tool = ['project_summary', 'project_timeline'].includes(routed.tool) && !args.project_id ? null : routed.tool;
-        const result = tool ? await runTool(ctx, scope, tool, args) : { error: 'No project given' };
+        const cached = { hit: false };
+        const result = tool ? await runTool(ctx, scope, tool, args, cached) : { error: 'No project given' };
+        if (cached.hit) usage.status = 'cached';
         toolsRun.push({ name: routed.tool, args });
         if (result.output) {
           answer = { kind: 'direct', title: result.output.title, facts: result.output.facts, calculated: result.output.calculated, analysis: [], recommendations: [], notice, entities: result.output.entities };
@@ -190,7 +220,7 @@ export async function ask(ctx: ApiCtx, input: { conversationId?: string | null; 
       try {
         for (let round = 0; round <= LIMITS.toolRounds(); round++) {
           const lastRound = round === LIMITS.toolRounds();
-          const res = await groqChat({ messages, tools: toolSchemas(), tool_choice: lastRound ? 'none' : 'auto', max_tokens: LIMITS.outputTokens() });
+          const res = await groqChat({ messages, tools: toolsFor(message, remembered), tool_choice: lastRound ? 'none' : 'auto', max_tokens: LIMITS.outputTokens() });
           usage.input += res.inputTokens; usage.output += res.outputTokens;
           const calls = (res.message?.tool_calls || []) as any[];
           if (!calls.length || lastRound) { final = String(res.message?.content || ''); break; }

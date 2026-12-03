@@ -35,6 +35,48 @@ function baseUrl(): string {
 export interface ChatResult { message: any; inputTokens: number; outputTokens: number }
 
 /**
+ * What Groq last reported about its limits (response headers). Used to wait briefly before a call that would go over
+ * the per-minute token limit, instead of being refused, and shown on the super admin usage page.
+ */
+export const providerLimits = {
+  requestsPerDay: null as number | null, requestsLeft: null as number | null,
+  tokensPerMinute: null as number | null, tokensLeft: null as number | null,
+  tokensResetAt: 0, updatedAt: 0,
+};
+
+/** Groq durations look like "7.66s", "2m59.5s" or "120ms". */
+function seconds(value: string | null): number | null {
+  if (!value) return null;
+  let total = 0; let matched = false;
+  for (const [, n, unit] of value.matchAll(/([\d.]+)(ms|h|m|s)/g)) {
+    matched = true;
+    total += Number(n) * (unit === 'h' ? 3600 : unit === 'm' ? 60 : unit === 'ms' ? 0.001 : 1);
+  }
+  return matched ? total : null;
+}
+
+function readLimits(res: Response) {
+  const num = (name: string) => { const v = Number(res.headers.get(name)); return res.headers.get(name) != null && Number.isFinite(v) ? v : null; };
+  const reset = seconds(res.headers.get('x-ratelimit-reset-tokens'));
+  providerLimits.requestsPerDay = num('x-ratelimit-limit-requests') ?? providerLimits.requestsPerDay;
+  providerLimits.requestsLeft = num('x-ratelimit-remaining-requests') ?? providerLimits.requestsLeft;
+  providerLimits.tokensPerMinute = num('x-ratelimit-limit-tokens') ?? providerLimits.tokensPerMinute;
+  providerLimits.tokensLeft = num('x-ratelimit-remaining-tokens') ?? providerLimits.tokensLeft;
+  if (reset != null) providerLimits.tokensResetAt = Date.now() + reset * 1000;
+  providerLimits.updatedAt = Date.now();
+}
+
+/** Wait (at most 15 s) when Groq said too few tokens are left in this minute for the next call. */
+async function pace(body: unknown, maxTokens: number) {
+  const need = Math.ceil(JSON.stringify(body).length / 4) + maxTokens;
+  const wait = providerLimits.tokensResetAt - Date.now();
+  if (providerLimits.tokensLeft != null && providerLimits.tokensLeft < need && wait > 0) {
+    await new Promise((resolve) => setTimeout(resolve, Math.min(wait, 15000)));
+    providerLimits.tokensLeft = null;
+  }
+}
+
+/**
  * One chat completion. On 429 (the free tier's per-minute token limit) it waits once for the time Groq asks for, when
  * that is at most 15 seconds, and tries again; otherwise the caller shows the data it has and says the AI is busy.
  */
@@ -55,6 +97,7 @@ export async function groqChat(body: { messages: any[]; tools?: any[]; tool_choi
 }
 
 async function groqOnce(body: { messages: any[]; tools?: any[]; tool_choice?: 'auto' | 'none'; max_tokens?: number }): Promise<ChatResult> {
+  await pace(body, body.max_tokens || 600);
   let res: Response;
   try {
     res = await fetch(`${baseUrl()}/chat/completions`, {
@@ -70,6 +113,7 @@ async function groqOnce(body: { messages: any[]; tools?: any[]; tool_choice?: 'a
     logger.error('AI provider unreachable', { cause: err.cause?.code || err.cause?.message }, err);
     throw new ProviderError(`AI provider unreachable: ${err.message}`);
   }
+  readLimits(res);
   if (!res.ok) {
     const detail = await res.text().catch(() => '');
     logger.error('AI provider error', { status: res.status }, new Error(`Groq ${res.status}: ${detail.slice(0, 400)}`));
