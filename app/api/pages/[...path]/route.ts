@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { loaderFor } from '@/lib/page-loaders';
 import { logger } from '@/lib/debug-logger';
+import { asPageLoad } from '@/lib/db/priority';
 
 export const dynamic = 'force-dynamic';
 
@@ -15,7 +16,8 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
   const load = loaderFor(path, request.nextUrl.searchParams);
   if (!load) return NextResponse.json({ error: 'Not found' }, { status: 404 });
   try {
-    return NextResponse.json(await load(), { headers: { 'Cache-Control': 'private, no-store' } });
+    // A page is waiting on this: its database work goes ahead of background requests (lib/db/priority.ts)
+    return NextResponse.json(await asPageLoad(load), { headers: { 'Cache-Control': 'private, no-store' } });
   } catch (error) {
     logger.error('Page data failed', { path: path.join('/') }, error as Error);
     return NextResponse.json({ error: 'Could not load the page data' }, { status: 500 });

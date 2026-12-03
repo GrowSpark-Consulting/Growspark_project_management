@@ -3,9 +3,11 @@
  * `.rpc(fn, args)`), executed through Prisma's Postgres connection instead of PostgREST, so existing
  * server code keeps working when the Data API is switched off.
  *
- * - A "user" runner runs every query in withUser (row-level security applies); with no signed-in user
- *   it runs as the anonymous role, as PostgREST did. A "system" runner uses withSystem, and is only
- *   used where the service-role client was used before, after the API's own checks.
+ * - A "user" runner runs every query in a transaction as the signed-in user (row-level security applies,
+ *   same settings as withUser); with no signed-in user it runs as the anonymous role, as PostgREST did.
+ *   A "system" runner runs as withSystem does, and is only used where the service-role client was used
+ *   before, after the API's own checks. Transactions use inTransaction (lib/db/index.ts): fewer round
+ *   trips, and a select does not wait for COMMIT.
  * - Results follow PostgREST: { data, error, count, status, statusText }. Embedded resources are objects
  *   (many-to-one, one-to-one) or arrays (one-to-many); single() fails with PGRST116; JSON is built by
  *   Postgres itself, so values serialize exactly as through the Data API.
@@ -15,7 +17,7 @@
  * Only the query features this codebase uses are implemented; anything else fails with a clear error.
  */
 /* eslint-disable @typescript-eslint/no-explicit-any */
-import { withUser, withSystem, withAnon, type Tx } from './index';
+import { withSystem, inTransaction, type RawTx } from './index';
 
 export type Runner = { kind: 'system' } | { kind: 'user'; userId: () => Promise<string | null> };
 
@@ -379,10 +381,11 @@ function limitSql(sql: Sql, level: Level): string {
 
 // ------------------------------------------------------------------ execution
 
-async function run<T>(runner: Runner, fn: (tx: Tx) => Promise<T>): Promise<T> {
-  if (runner.kind === 'system') return withSystem(fn);
+/** Runs fn in one transaction as the runner's identity. readOnly: a select (does not wait for COMMIT). */
+async function run<T>(runner: Runner, fn: (tx: RawTx) => Promise<T>, readOnly = false): Promise<T> {
+  if (runner.kind === 'system') return inTransaction({ kind: 'system' }, fn, readOnly);
   const userId = await runner.userId();
-  return userId ? withUser(userId, fn) : withAnon(fn);
+  return inTransaction(userId ? { kind: 'user', userId } : { kind: 'anon' }, fn, readOnly);
 }
 
 class SingleViolation extends Error {
@@ -400,6 +403,10 @@ function toError(e: unknown): PostgrestLikeError {
   const cause = err?.meta?.driverAdapterError?.cause;
   if (cause) {
     return { code: String(cause.originalCode || cause.code || 'XX000'), message: String(cause.originalMessage || cause.message), details: cause.detail ?? null, hint: cause.hint ?? null };
+  }
+  // A database error straight from node-postgres (fast transactions): SQLSTATE code, message, detail, hint
+  if (typeof err?.code === 'string' && /^[0-9A-Z]{5}$/.test(err.code) && err?.severity) {
+    return { code: err.code, message: String(err.message), details: err.detail ?? null, hint: err.hint ?? null };
   }
   return { code: 'PGRST000', message: err?.message ? String(err.message) : 'Database error', details: null, hint: null };
 }
@@ -524,7 +531,7 @@ export class QueryBuilder<T = any> implements PromiseLike<QueryResult<T>> {
       const result = await run(this.runner, async (tx) => {
         if (this.action === 'select') return this.runSelect(tx, sql, top, fields);
         return this.runWrite(tx, sql, top, fields);
-      });
+      }, this.action === 'select');
       return { data: result.data, error: null, count: result.count, status: this.action === 'insert' || this.action === 'upsert' ? 201 : 200, statusText: 'OK' };
     } catch (e) {
       const error = toError(e);
@@ -539,7 +546,7 @@ export class QueryBuilder<T = any> implements PromiseLike<QueryResult<T>> {
     throw new SingleViolation(rows.length);
   }
 
-  private async runSelect(tx: Tx, sql: Sql, top: Level, fields: Field[]) {
+  private async runSelect(tx: RawTx, sql: Sql, top: Level, fields: Field[]) {
     const where = conditions(sql, top, fields);
     const whereSql = where.length ? ` where ${where.join(' and ')}` : '';
     let count: number | null = null;
@@ -561,7 +568,7 @@ export class QueryBuilder<T = any> implements PromiseLike<QueryResult<T>> {
     return { data: this.shape(JSON.parse(rows[0].j)), count };
   }
 
-  private async runWrite(tx: Tx, sql: Sql, top: Level, fields: Field[]) {
+  private async runWrite(tx: RawTx, sql: Sql, top: Level, fields: Field[]) {
     const returning = this.selectText !== null;
     let statement: string;
     const table = top.from;

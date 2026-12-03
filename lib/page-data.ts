@@ -8,6 +8,7 @@
 import { headers } from 'next/headers';
 import { notFound, redirect } from 'next/navigation';
 import { backendUrl } from './frontend-mode';
+import { asPageLoad } from './db/priority';
 
 export type PageOutcome<T> =
   | { kind: 'ok'; data: T }
@@ -19,7 +20,7 @@ const BACKEND_TIMEOUT_MS = 30_000;
 
 export async function loadPage<T>(path: string, local: () => Promise<PageOutcome<T>>): Promise<PageOutcome<T>> {
   const backend = backendUrl();
-  if (!backend) return local();
+  if (!backend) return asPageLoad(local);
   const incoming = await headers();
   const forward: Record<string, string> = { accept: 'application/json' };
   for (const name of ['cookie', 'x-forwarded-for', 'user-agent']) {

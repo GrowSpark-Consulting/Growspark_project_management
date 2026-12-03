@@ -18,8 +18,10 @@
  * Server-only: importing this from a client component fails, because node-postgres needs Node.
  */
 import { PrismaPg } from '@prisma/adapter-pg';
+import pg from 'pg';
 import { PrismaClient, Prisma } from './generated/client';
 import { isFrontendOnly, refuseDataAccess } from '../frontend-mode';
+import { isPageLoad } from './priority';
 
 export type Tx = Prisma.TransactionClient;
 export { Prisma };
@@ -30,25 +32,32 @@ const DEFAULT_TIMEOUT_MS = 15_000;
 
 type Options = { organizationId?: string; timeoutMs?: number };
 
-const cache = globalThis as unknown as { __pmPrisma?: PrismaClient };
+const cache = globalThis as unknown as { __pmPrisma?: PrismaClient; __pmPool?: pg.Pool };
 
-/** The shared client. Created on first use, and kept across hot reloads in development. */
-export function db(): PrismaClient {
-  if (!cache.__pmPrisma) {
+/** The connection pool, shared by Prisma and the query layer's fast transactions (one limit for both). */
+function pool(): pg.Pool {
+  if (!cache.__pmPool) {
     if (isFrontendOnly()) refuseDataAccess('The database');
     const connectionString = process.env.DATABASE_URL;
     if (!connectionString) throw new Error('DATABASE_URL is not set');
     // Sized for one long-running server (Render) behind Supabase's session pooler, where every app
     // and Supabase itself share the plan's connection limit (60 on the Free plan).
-    const adapter = new PrismaPg(
-      {
-        connectionString,
-        max: Number(process.env.DB_POOL_MAX) || 5,
-        idleTimeoutMillis: 30_000, // hand idle connections back to the pooler
-        connectionTimeoutMillis: 10_000, // fail fast when the database cannot be reached
-      },
-      schemaName() ? { schema: schemaName() } : undefined,
-    );
+    cache.__pmPool = new pg.Pool({
+      connectionString,
+      max: Number(process.env.DB_POOL_MAX) || 5,
+      idleTimeoutMillis: 30_000, // hand idle connections back to the pooler
+      connectionTimeoutMillis: 10_000, // fail fast when the database cannot be reached
+    });
+    // A connection that drops while idle must not crash the server; the pool replaces it
+    cache.__pmPool.on('error', () => {});
+  }
+  return cache.__pmPool;
+}
+
+/** The shared client. Created on first use, and kept across hot reloads in development. */
+export function db(): PrismaClient {
+  if (!cache.__pmPrisma) {
+    const adapter = new PrismaPg(pool(), schemaName() ? { schema: schemaName() } : undefined);
     cache.__pmPrisma = new PrismaClient({ adapter });
   }
   return cache.__pmPrisma;
@@ -96,29 +105,135 @@ export function userRole(): string {
   return role;
 }
 
+/** A signed-in user's transaction settings: the role, the statement timeout and the JWT claims. */
+function userSettings(userId: string, organizationId?: string): Array<[string, string]> {
+  if (!UUID.test(userId)) throw new Error('withUser needs the user id (a uuid)');
+  if (organizationId !== undefined && !UUID.test(organizationId)) throw new Error('organizationId must be a uuid');
+  return [
+    ['role', userRole()],
+    ...limits(),
+    ['request.jwt.claims', JSON.stringify({ sub: userId, role: 'authenticated' })],
+    ['request.jwt.claim.sub', userId],
+    ['request.jwt.claim.role', 'authenticated'],
+    ['app.organization_id', organizationId ?? ''],
+  ];
+}
+
+function anonSettings(): Array<[string, string]> {
+  return [
+    ['role', anonRole()],
+    ...limits(),
+    ['request.jwt.claims', JSON.stringify({ role: 'anon' })],
+    ['request.jwt.claim.role', 'anon'],
+  ];
+}
+
+function systemSettings(): Array<[string, string]> {
+  const role = systemRole();
+  return [...(role ? [['role', role] as [string, string]] : []), ...limits()];
+}
+
 /** Run fn as the signed-in user, with row-level security applied. */
 export async function withUser<T>(userId: string, fn: (tx: Tx) => Promise<T>, options: Options = {}): Promise<T> {
-  if (!UUID.test(userId)) throw new Error('withUser needs the user id (a uuid)');
-  if (options.organizationId !== undefined && !UUID.test(options.organizationId)) {
-    throw new Error('organizationId must be a uuid');
-  }
-  const role = userRole();
-  const claims = JSON.stringify({ sub: userId, role: 'authenticated' });
+  const settings = userSettings(userId, options.organizationId);
   return db().$transaction(
     async (tx) => {
       // Same settings as `set local role` + `set local statement_timeout` + the claims, in one round trip
-      await applySettings(tx, [
-        ['role', role],
-        ...limits(),
-        ['request.jwt.claims', claims],
-        ['request.jwt.claim.sub', userId],
-        ['request.jwt.claim.role', 'authenticated'],
-        ['app.organization_id', options.organizationId ?? ''],
-      ]);
+      await applySettings(tx, settings);
       return fn(tx);
     },
     { timeout: options.timeoutMs ?? DEFAULT_TIMEOUT_MS },
   );
+}
+
+/** Who a fast transaction runs as (the same three identities as withUser, withAnon and withSystem). */
+export type Identity = { kind: 'user'; userId: string } | { kind: 'anon' } | { kind: 'system' };
+
+/** The two raw-query methods the query layer uses, over a plain connection. */
+export type RawTx = Pick<Tx, '$queryRawUnsafe' | '$executeRawUnsafe'>;
+
+/**
+ * The query layer's transaction, with fewer waits on the database than a Prisma transaction (each wait is a
+ * network round trip, ~60 ms from Render to the shared database):
+ *   - BEGIN and the settings go together in one message (the settings are fixed role names, a number and
+ *     the user's checked uuid, quoted by node-postgres), so they cost one wait instead of two;
+ *   - a read (readOnly) gets its rows without waiting for COMMIT, which still runs before the connection is
+ *     handed back. A write waits for COMMIT as before.
+ * A read therefore waits twice instead of four times. The same settings are transaction-local as before, and
+ * row-level security applies exactly as in withUser / withAnon. DB_FAST_TX=0 switches back to Prisma
+ * transactions.
+ */
+export async function inTransaction<T>(who: Identity, fn: (tx: RawTx) => Promise<T>, readOnly: boolean): Promise<T> {
+  const settings = who.kind === 'user' ? userSettings(who.userId) : who.kind === 'anon' ? anonSettings() : systemSettings();
+  if (process.env.DB_FAST_TX === '0') {
+    if (who.kind === 'user') return withUser(who.userId, fn);
+    return who.kind === 'anon' ? withAnon(fn) : withSystem(fn);
+  }
+  db(); // the pool and Prisma share their setup
+  await takeTurn(isPageLoad());
+  let client: pg.PoolClient;
+  try {
+    client = await pool().connect();
+  } catch (error) {
+    endTurn();
+    throw error;
+  }
+  const done = (error?: Error) => { client.release(error); endTurn(); };
+  let result: T;
+  try {
+    const calls = settings.map(([name, value]) => `set_config(${client.escapeLiteral(name)}, ${client.escapeLiteral(value)}, true)`);
+    await client.query(calls.length ? `begin; select ${calls.join(', ')}` : 'begin');
+    result = await fn(rawTx(client));
+  } catch (error) {
+    try {
+      await client.query('rollback');
+      done();
+    } catch (rollbackError) {
+      done(rollbackError as Error); // a broken connection is closed, not reused
+    }
+    throw error;
+  }
+  const commit = client.query('commit').then(
+    () => done(),
+    (error: Error) => { done(error); throw error; },
+  );
+  if (readOnly) {
+    commit.catch(() => {}); // a read has nothing to keep; the connection is still cleaned up above
+    return result;
+  }
+  await commit;
+  return result;
+}
+
+/**
+ * Turns for the query layer's transactions, one per pool connection. When all are busy, a page load
+ * (lib/db/priority.ts) waits in front of background requests, so a tab switch is not stuck behind the
+ * widgets of the page just left. A finished turn is handed straight to the next in line.
+ */
+const turns = globalThis as unknown as { __pmTurns?: { busy: number; first: Array<() => void>; rest: Array<() => void> } };
+function turnState() {
+  return (turns.__pmTurns ??= { busy: 0, first: [], rest: [] });
+}
+function takeTurn(pageLoad: boolean): Promise<void> {
+  const state = turnState();
+  if (state.busy < (Number(process.env.DB_POOL_MAX) || 5)) {
+    state.busy += 1;
+    return Promise.resolve();
+  }
+  return new Promise((resolve) => (pageLoad ? state.first : state.rest).push(resolve));
+}
+function endTurn() {
+  const state = turnState();
+  const next = state.first.shift() || state.rest.shift();
+  if (next) next();
+  else state.busy -= 1;
+}
+
+function rawTx(client: pg.PoolClient): RawTx {
+  return {
+    $queryRawUnsafe: (async (sql: string, ...params: unknown[]) => (await client.query(sql, params)).rows) as RawTx['$queryRawUnsafe'],
+    $executeRawUnsafe: (async (sql: string, ...params: unknown[]) => (await client.query(sql, params)).rowCount ?? 0) as RawTx['$executeRawUnsafe'],
+  };
 }
 
 /** Role signed-out requests run as (`anon` on Supabase), so row-level security applies to them too. */
@@ -130,15 +245,10 @@ export function anonRole(): string {
 
 /** Run fn with no signed-in user, as the anonymous role (row-level security applies). */
 export async function withAnon<T>(fn: (tx: Tx) => Promise<T>, options: Pick<Options, 'timeoutMs'> = {}): Promise<T> {
-  const role = anonRole();
+  const settings = anonSettings();
   return db().$transaction(
     async (tx) => {
-      await applySettings(tx, [
-        ['role', role],
-        ...limits(),
-        ['request.jwt.claims', JSON.stringify({ role: 'anon' })],
-        ['request.jwt.claim.role', 'anon'],
-      ]);
+      await applySettings(tx, settings);
       return fn(tx);
     },
     { timeout: options.timeoutMs ?? DEFAULT_TIMEOUT_MS },
@@ -147,10 +257,10 @@ export async function withAnon<T>(fn: (tx: Tx) => Promise<T>, options: Pick<Opti
 
 /** Run fn as the server itself (no user). Only after the API has checked the caller's access. */
 export async function withSystem<T>(fn: (tx: Tx) => Promise<T>, options: Pick<Options, 'timeoutMs'> = {}): Promise<T> {
-  const role = systemRole();
+  const settings = systemSettings();
   return db().$transaction(
     async (tx) => {
-      await applySettings(tx, [...(role ? [['role', role] as [string, string]] : []), ...limits()]);
+      await applySettings(tx, settings);
       return fn(tx);
     },
     { timeout: options.timeoutMs ?? DEFAULT_TIMEOUT_MS },
