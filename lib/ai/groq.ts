@@ -80,23 +80,34 @@ async function pace(body: unknown, maxTokens: number) {
  * One chat completion. On 429 (the free tier's per-minute token limit) it waits once for the time Groq asks for, when
  * that is at most 15 seconds, and tries again; otherwise the caller shows the data it has and says the AI is busy.
  */
-export async function groqChat(body: { messages: any[]; tools?: any[]; tool_choice?: 'auto' | 'none'; max_tokens?: number }): Promise<ChatResult> {
+/**
+ * The request body. `model` overrides the default model (the planner can use its own); `response_format` asks for a
+ * JSON object only (Groq's JSON mode).
+ */
+export type ChatBody = {
+  messages: any[]; tools?: any[]; tool_choice?: 'auto' | 'none'; max_tokens?: number;
+  model?: string; response_format?: { type: 'json_object' };
+};
+/** timeoutMs: how long to wait for the answer (default AI_TIMEOUT_MS, else 20 s). */
+export type ChatOptions = { timeoutMs?: number };
+
+export async function groqChat(body: ChatBody, options: ChatOptions = {}): Promise<ChatResult> {
   try {
-    return await groqOnce(body);
+    return await groqOnce(body, options);
   } catch (e) {
     if (e instanceof ProviderError && e.finalFromFailed) {
       return { message: { role: 'assistant', content: e.finalFromFailed }, inputTokens: 0, outputTokens: 0 };
     }
-    if (e instanceof ProviderError && e.toolUseFailed) return groqOnce(body);
+    if (e instanceof ProviderError && e.toolUseFailed) return groqOnce(body, options);
     if (e instanceof ProviderError && e.status === 429 && e.retryAfter != null && e.retryAfter <= 15) {
       await new Promise((resolve) => setTimeout(resolve, Math.max(1, e.retryAfter!) * 1000));
-      return groqOnce(body);
+      return groqOnce(body, options);
     }
     throw e;
   }
 }
 
-async function groqOnce(body: { messages: any[]; tools?: any[]; tool_choice?: 'auto' | 'none'; max_tokens?: number }): Promise<ChatResult> {
+async function groqOnce(body: ChatBody, options: ChatOptions = {}): Promise<ChatResult> {
   await pace(body, body.max_tokens || 600);
   let res: Response;
   try {
@@ -104,8 +115,8 @@ async function groqOnce(body: { messages: any[]; tools?: any[]; tool_choice?: 'a
       method: 'POST',
       headers: { authorization: `Bearer ${process.env.GROQ_API_KEY}`, 'content-type': 'application/json' },
       // gpt-oss models think before answering; low effort keeps output tokens for the answer itself
-      body: JSON.stringify({ model: aiModel(), temperature: 0.2, ...(aiModel().startsWith('openai/gpt-oss') ? { reasoning_effort: 'low', include_reasoning: false } : {}), ...body }),
-      signal: AbortSignal.timeout(Number(process.env.AI_TIMEOUT_MS) || 20000),
+      body: JSON.stringify({ model: aiModel(), temperature: 0.2, ...((body.model || aiModel()).startsWith('openai/gpt-oss') ? { reasoning_effort: 'low', include_reasoning: false } : {}), ...body }),
+      signal: AbortSignal.timeout(options.timeoutMs || Number(process.env.AI_TIMEOUT_MS) || 20000),
     });
   } catch (e) {
     const err = e as Error & { cause?: { code?: string; message?: string } };

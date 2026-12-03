@@ -1,14 +1,21 @@
-// AI Project Planner. Real users, real Next.js server (port 3100), real local database.
-// Usage: node tests/local-e2e/ai-planner.mjs (after the seed).
+// AI Project Planner. Real users, real Next.js server (port 3100), real local database, a FAKE Groq server.
+// Usage: start the app with GROQ_API_KEY=test GROQ_BASE_URL=http://127.0.0.1:56990/v1 AI_PLANNER_DAILY_LIMIT_USER=40
+// AI_PLANNER_DAILY_LIMIT_ORG=500, then: node tests/local-e2e/ai-planner.mjs (after the seed).
 // Phase 1 (foundations): the ai_project_plans table and its rules in the database (only the owner and super admins
 // see or change a plan; nobody creates a plan in someone else's name; status values are checked; updated_at moves),
 // the 'planner' kind in ai_usage, and task creation through the shared createTask() (lib/task-service.ts) answering
 // exactly as POST /api/tasks did before.
+// Phase 2 (document and requirements): upload checks (type, signature, size, pages, scanned, too much text), who may
+// plan which project with which team, background generation with progress, long documents in parts, repair of an
+// unusable AI answer, failure and Retry from the failed step, waiting for AI capacity, recovery of a run cut off by a
+// restart, one plan at a time, daily limits, usage counting, and that no employee data is sent to the AI.
 import fs from 'node:fs';
+import http from 'node:http';
 import path from 'node:path';
 import pg from 'pg';
 import { loadEnv, adminClient, signIn, call, payload, Report, isoDate } from './lib.mjs';
 import { seed, IDS, PERSONAS } from './seed.mjs';
+import { makePdf, specPdf } from './pdf-fixture.mjs';
 
 const report = new Report('AI Project Planner');
 const RUN = Date.now().toString(36);
@@ -26,6 +33,69 @@ function readEnvVar(name) {
   return m ? m[1].replace(/^["']|["']$/g, '') : '';
 }
 const SCHEMA = readEnvVar('DB_SCHEMA') || 'public';
+
+// ---------------------------------------------------------------- a fake Groq (OpenAI-compatible) server
+// mode: ok | repair-once | garbage | busy (two 429s, then ok) | slow (answers after 4 s) | empty
+let mode = 'ok';
+let busyLeft = 0;
+const seen = [];
+const fake = http.createServer((req, res) => {
+  let raw = '';
+  req.on('data', (c) => { raw += c; });
+  req.on('end', () => {
+    const body = JSON.parse(raw || '{}');
+    const msgs = body.messages || [];
+    const system = msgs[0]?.content || '';
+    const last = [...msgs].reverse().find((m) => m.role === 'user')?.content || '';
+    seen.push({ at: Date.now(), mode, system, user: last, all: JSON.stringify(msgs), json: body.response_format?.type });
+    const reply = (content, status = 200, headers = {}) => {
+      res.writeHead(status, { 'content-type': 'application/json', ...headers });
+      res.end(JSON.stringify(status === 200 ? { choices: [{ message: { role: 'assistant', content } }], usage: { prompt_tokens: 1200, completion_tokens: 300 } } : { error: { message: 'rate limited' } }));
+    };
+    if (!/list what it asks for/.test(system)) return reply('{}');
+    const part = Number((last.match(/Section (\d+) of/) || [])[1] || 1);
+    const good = JSON.stringify({
+      objectives: [`Objective of part ${part}`],
+      modules: [{ name: `Area ${part}`, summary: `Customer area ${part}`, features: ['Manage items', 'Item forms'] }],
+      frontend: [`Item forms for area ${part}`], backend: ['Item API'], database: ['Items table'], integrations: [],
+      testing: ['Form tests'], deliverables: [`Working area ${part}`], dependencies: [], unclear: [`Item limits of area ${part}`],
+    });
+    const isRepair = /could not be used/.test(last);
+    if (mode === 'garbage') return reply('Sorry, I cannot help with that.');
+    if (mode === 'repair-once' && !isRepair) return reply('Here is the list: modules are Area 1');
+    if (mode === 'busy' && busyLeft > 0) { busyLeft -= 1; return reply(null, 429, { 'retry-after': '1' }); }
+    if (mode === 'empty') return reply(JSON.stringify({ objectives: [], modules: [], frontend: [], backend: [], database: [], integrations: [], testing: [], deliverables: [], dependencies: [], unclear: [] }));
+    if (mode === 'slow') return setTimeout(() => reply(good), 4000);
+    return reply(good);
+  });
+});
+const plannerCalls = (since) => seen.filter((s) => s.at >= since && /list what it asks for/.test(s.system)).length;
+
+/** Uploads a plan as `who` (multipart, like the browser). fields override the defaults. */
+async function upload(who, file, fields = {}) {
+  const form = new FormData();
+  if (file) form.append('file', new Blob([file.data], { type: file.type || 'application/pdf' }), file.name);
+  const values = { project_id: IDS.website, team_ids: JSON.stringify([S.ids.emp1, S.ids.emp2]), start_date: isoDate(), deadline: isoDate(new Date(Date.now() + 45 * 864e5)), notes: 'Phase one only', ...fields };
+  for (const [k, v] of Object.entries(values)) if (v !== undefined) form.append(k, v);
+  const res = await fetch(`${env.appUrl}/api/ai/planner/plans`, { method: 'POST', headers: who ? { cookie: S[who].cookie } : {}, body: form });
+  let json = null; try { json = await res.json(); } catch { /* empty */ }
+  const plan = json?.data;
+  if (plan?.id) created.plans.push(plan.id);
+  return { status: res.status, body: json, plan };
+}
+
+/** Polls the plan (as pm) until it leaves "generating" or the time runs out. */
+async function settled(planId, who = 'pm', ms = 45000) {
+  const until = Date.now() + ms;
+  let last = null;
+  while (Date.now() < until) {
+    const r = await api(who, 'GET', `/api/ai/planner/plans/${planId}`);
+    last = payload(r);
+    if (last && last.status !== 'generating') return last;
+    await new Promise((res) => setTimeout(res, 700));
+  }
+  return last;
+}
 
 /**
  * Runs `fn(client)` inside one transaction as the app's request role with `userId` signed in (row-level security
@@ -49,9 +119,11 @@ async function asUser(userId, fn) {
 }
 
 async function main() {
+  await new Promise((r) => fake.listen(56990, '127.0.0.1', r));
   report.start('Setup');
   const { ids } = await seed({ quiet: true });
-  for (const key of ['superadmin', 'pm', 'pm2', 'emp1', 'outsider']) S[key] = await signIn(env, PERSONAS[key].email);
+  S.ids = ids;
+  for (const key of ['superadmin', 'pm', 'pm2', 'emp1', 'outsider', 'client']) S[key] = await signIn(env, PERSONAS[key].email);
   report.record('SETUP', true, 'seeded');
 
   // ------------------------------------------------------------------ the table
@@ -138,9 +210,150 @@ async function main() {
   report.status('TASK-employee-assigns-other', await api('emp1', 'POST', '/api/tasks', { name: `Not allowed ${RUN}`, project_id: IDS.website, assignee_ids: [ids.pm] }), 403, 'the assignment rules still apply');
   report.status('TASK-bad-dates', await api('pm', 'POST', '/api/tasks', { name: `Bad dates ${RUN}`, project_id: IDS.website, start_date: '2026-12-10', due_date: '2026-12-01' }), 400, 'and the validation');
   report.status('TASK-other-project', await api('outsider', 'POST', '/api/tasks', { name: `Outside ${RUN}`, project_id: IDS.website }), [403, 404], 'and project access');
+
+  await phase2(ids);
+}
+
+// ==================================================================== Phase 2: document and requirements
+async function phase2(ids) {
+  const spec = (pages = 2, name = `spec-${RUN}.pdf`) => ({ name, data: specPdf(`Shop requirements ${RUN}`, pages) });
+
+  report.start('Who may plan');
+  report.status('P2-employee', await upload('emp1', spec()), 403, 'an employee cannot start a plan');
+  report.status('P2-client', await upload('client', spec()), 403, 'a client cannot');
+  report.status('P2-signed-out', await upload(null, spec()), 401, 'nor anyone signed out');
+  report.status('P2-other-project', await upload('pm2', spec()), [403, 404], 'a manager cannot plan a project they do not manage');
+  report.status('P2-team-above', await upload('pm', spec(), { team_ids: JSON.stringify([ids.emp1, ids.superadmin]) }), 400, 'nor put someone above them in the team');
+  report.status('P2-team-outsider', await upload('pm', spec(), { team_ids: JSON.stringify([ids.outsider]) }), 400, 'nor someone not on the project team');
+  report.status('P2-team-none', await upload('pm', spec(), { team_ids: '[]' }), 400, 'a team is required');
+  report.status('P2-bad-dates', await upload('pm', spec(), { start_date: '2026-12-20', deadline: '2026-12-10' }), 400, 'the deadline must be after the start');
+
+  report.start('Upload checks');
+  report.status('P2-not-pdf', await upload('pm', { name: `notes-${RUN}.pdf`, data: Buffer.from('just some text, not a PDF at all') }), 415, 'a renamed text file is refused (PDF signature checked)');
+  report.status('P2-docx', await upload('pm', { name: `spec-${RUN}.docx`, data: Buffer.from('PK fake docx') }), 415, 'only PDF is accepted');
+  report.status('P2-empty', await upload('pm', { name: `empty-${RUN}.pdf`, data: Buffer.alloc(0) }), 400, 'an empty file is refused');
+  report.status('P2-too-large', await upload('pm', { name: `big-${RUN}.pdf`, data: Buffer.concat([Buffer.from('%PDF-1.4\n'), Buffer.alloc(5 * 1024 * 1024, 32)]) }), 413, 'over 4 MB is refused');
+  report.status('P2-scanned', await upload('pm', { name: `scan-${RUN}.pdf`, data: makePdf([[], [], []]) }), 422, 'a PDF without text (scanned) is explained');
+  report.status('P2-too-many-pages', await upload('pm', { name: `long-${RUN}.pdf`, data: makePdf(Array.from({ length: 61 }, (_, i) => [`Page ${i + 1} requirement`])) }), 413, 'over 60 pages is refused');
+  report.status('P2-too-much-text', await upload('pm', spec(25, `huge-${RUN}.pdf`)), 413, 'over 60,000 characters of text is refused');
+
+  report.start('Generating: requirements in the background');
+  const usageBefore = (await admin.from('ai_usage').select('id', { count: 'exact', head: true }).eq('user_id', ids.pm).eq('kind', 'planner')).count || 0;
+  let since = Date.now();
+  mode = 'ok';
+  const first = await upload('pm', spec(2));
+  report.record('P2-started', first.status === 202 && first.plan?.status === 'generating' && first.plan?.project?.id === IDS.website, `status ${first.status}, ${first.plan?.status}`);
+  if (!first.plan?.id) return;
+  const done = await settled(first.plan.id);
+  report.record('P2-ready', done?.status === 'ready' && (done.requirements?.modules || []).some((m) => m.name === 'Area 1'), `${done?.status}: ${done?.stage}; modules ${(done?.requirements?.modules || []).map((m) => m.name).join(', ')}`);
+  report.record('P2-source', done?.source?.pages === 2 && done?.source?.file_name === `spec-${RUN}.pdf` && done?.progress?.total === 1, `pages ${done?.source?.pages}, parts ${done?.progress?.total}`);
+  report.record('P2-unclear-kept', (done?.requirements?.unclear || []).length > 0, 'unclear points are kept for the manager');
+  report.record('P2-json-mode', seen.filter((s) => s.at >= since).every((s) => s.json === 'json_object'), 'JSON-only replies requested');
+  await step('P2-text-removed', async () => {
+    const { data } = await admin.from('ai_project_plans').select('analysis, source').eq('id', first.plan.id).single();
+    const stored = JSON.stringify(data || {});
+    report.record('P2-text-removed', !stored.includes('The system shall') && !!data?.source?.sha256, 'the document text is removed once the requirements are found; its fingerprint is kept');
+  });
+  await step('P2-usage', async () => {
+    const after = (await admin.from('ai_usage').select('id', { count: 'exact', head: true }).eq('user_id', ids.pm).eq('kind', 'planner')).count || 0;
+    report.record('P2-usage', after - usageBefore === plannerCalls(since), `${after - usageBefore} planner call(s) counted in ai_usage`);
+  });
+  await step('P2-no-people-data', async () => {
+    const sent = seen.map((s) => s.all).join('\n');
+    const leaks = Object.values(PERSONAS).flatMap((p) => [p.name, p.email]).filter((v) => sent.includes(v));
+    report.record('P2-no-people-data', leaks.length === 0 && !sent.includes(ids.emp1), leaks.length ? `sent: ${leaks.join(', ')}` : 'no names, emails or ids of people were sent to the AI');
+  });
+
+  report.start('Who may open a plan');
+  report.status('P2-owner-opens', await api('pm', 'GET', `/api/ai/planner/plans/${first.plan.id}`), 200);
+  report.status('P2-other-manager', await api('pm2', 'GET', `/api/ai/planner/plans/${first.plan.id}`), 404, "another manager gets 'not found'");
+  report.status('P2-employee-opens', await api('emp1', 'GET', `/api/ai/planner/plans/${first.plan.id}`), 403, 'an employee cannot use the planner');
+  report.status('P2-superadmin-opens', await api('superadmin', 'GET', `/api/ai/planner/plans/${first.plan.id}`), 200);
+  await step('P2-list', async () => {
+    const mine = payload(await api('pm', 'GET', `/api/ai/planner/plans?project_id=${IDS.website}`)) || [];
+    const theirs = payload(await api('pm2', 'GET', '/api/ai/planner/plans')) || [];
+    report.record('P2-list', mine.some((p) => p.id === first.plan.id) && !theirs.some((p) => p.id === first.plan.id) && !JSON.stringify(mine).includes('The system shall'),
+      `own list has the plan (${mine.length}); another manager's list does not; no document text in lists`);
+  });
+  report.status('P2-retry-not-failed', await api('pm', 'POST', `/api/ai/planner/plans/${first.plan.id}/retry`), 409, 'only a failed plan can be retried');
+
+  report.start('Long documents, repair, failure, capacity');
+  since = Date.now(); mode = 'ok';
+  const long = await upload('pm', spec(6, `long-${RUN}.pdf`));
+  const longDone = long.plan?.id ? await settled(long.plan.id) : null;
+  report.record('P2-parts', longDone?.status === 'ready' && longDone?.progress?.total >= 2 && plannerCalls(since) === longDone.progress.total && (longDone.requirements?.modules || []).length >= 2,
+    `${longDone?.progress?.total} parts, ${plannerCalls(since)} calls, modules merged: ${(longDone?.requirements?.modules || []).map((m) => m.name).join(', ')}`);
+
+  since = Date.now(); mode = 'repair-once';
+  const rep = await upload('pm', spec(2, `repair-${RUN}.pdf`));
+  const repDone = rep.plan?.id ? await settled(rep.plan.id) : null;
+  report.record('P2-repair', repDone?.status === 'ready' && plannerCalls(since) === 2, `an unusable answer is repaired once (${plannerCalls(since)} calls): ${repDone?.status}`);
+
+  since = Date.now(); mode = 'garbage';
+  const bad = await upload('pm', spec(2, `garbage-${RUN}.pdf`));
+  const badDone = bad.plan?.id ? await settled(bad.plan.id) : null;
+  report.record('P2-failed', badDone?.status === 'failed' && /could not be used/i.test(badDone?.error || ''), `${badDone?.status}: ${badDone?.error}`);
+  await step('P2-text-kept-for-retry', async () => {
+    const { data } = await admin.from('ai_project_plans').select('analysis').eq('id', bad.plan.id).single();
+    report.record('P2-text-kept-for-retry', JSON.stringify(data?.analysis || {}).includes('The system shall'), 'after a failure the text is kept so Retry can continue');
+  });
+  report.status('P2-retry-other', await api('pm2', 'POST', `/api/ai/planner/plans/${bad.plan?.id}/retry`), 404, "another manager cannot retry it");
+  since = Date.now(); mode = 'ok';
+  const retried = await api('pm', 'POST', `/api/ai/planner/plans/${bad.plan?.id}/retry`);
+  const retryDone = bad.plan?.id ? await settled(bad.plan.id) : null;
+  report.record('P2-retry', retried.status === 202 && retryDone?.status === 'ready' && !retryDone?.error && plannerCalls(since) === 1, `retry ${retried.status} -> ${retryDone?.status} with ${plannerCalls(since)} call(s)`);
+
+  since = Date.now(); mode = 'busy'; busyLeft = 2;
+  const busy = await upload('pm', spec(2, `busy-${RUN}.pdf`));
+  const busyDone = busy.plan?.id ? await settled(busy.plan.id) : null;
+  report.record('P2-capacity', busyDone?.status === 'ready' && plannerCalls(since) === 3, `after two "rate limited" answers it waits and continues (${plannerCalls(since)} calls): ${busyDone?.status}`);
+
+  since = Date.now(); mode = 'empty';
+  const empty = await upload('pm', spec(2, `empty-${RUN}.pdf`));
+  const emptyDone = empty.plan?.id ? await settled(empty.plan.id) : null;
+  report.record('P2-nothing-found', emptyDone?.status === 'failed' && /No project requirements/.test(emptyDone?.error || ''), `${emptyDone?.status}: ${emptyDone?.error}`);
+
+  report.start('One at a time, restarts and limits');
+  mode = 'slow';
+  const slow = await upload('pm', spec(2, `slow-${RUN}.pdf`));
+  report.status('P2-one-at-a-time', await upload('pm', spec(2, `second-${RUN}.pdf`)), 409, 'a second plan waits until the first is generated');
+  const slowDone = slow.plan?.id ? await settled(slow.plan.id) : null;
+  report.record('P2-slow-done', slowDone?.status === 'ready', `the first one finishes: ${slowDone?.status}`);
+  mode = 'ok';
+
+  await step('P2-restart-resume', async () => {
+    // A run cut off by a restart: still "generating", text saved, no progress for 10 minutes, not running anywhere
+    const old = new Date(Date.now() - 10 * 60 * 1000).toISOString();
+    const { data: cut } = await admin.from('ai_project_plans').insert({
+      project_id: IDS.website, created_by: ids.pm, status: 'generating', stage: 'Finding requirements', updated_at: old, created_at: old,
+      inputs: { team_ids: [ids.emp1], start_date: isoDate(), deadline: isoDate(new Date(Date.now() + 30 * 864e5)) },
+      source: { file_name: `cut-${RUN}.pdf`, pages: 1 }, analysis: { sections: [{ text: 'R1 The system shall let users sign in with email.' }] },
+    }).select('id').single();
+    created.plans.push(cut.id);
+    const done2 = await settled(cut.id);
+    report.record('P2-restart-resume', done2?.status === 'ready', `a plan cut off by a restart is resumed when opened: ${done2?.status}`);
+  });
+  await step('P2-fresh-not-resumed', async () => {
+    const { data: fresh } = await admin.from('ai_project_plans').insert({
+      project_id: IDS.website, created_by: ids.pm2, status: 'generating', stage: `fresh-${RUN}`,
+      analysis: { sections: [{ text: 'R1 The system shall show a list.' }] }, source: { file_name: `fresh-${RUN}.pdf` },
+    }).select('id').single();
+    created.plans.push(fresh.id);
+    const r = payload(await api('superadmin', 'GET', `/api/ai/planner/plans/${fresh.id}`));
+    report.record('P2-fresh-not-resumed', r?.status === 'generating' && r?.stage === `fresh-${RUN}`, 'a plan that saved progress recently is left alone');
+    await admin.from('ai_project_plans').delete().eq('id', fresh.id);
+  });
+  await step('P2-daily-limit', async () => {
+    const rows = Array.from({ length: 40 }, () => ({ project_id: IDS.website, created_by: ids.pm2, status: 'discarded', source: { file_name: `limit-${RUN}.pdf` } }));
+    const { data } = await admin.from('ai_project_plans').insert(rows).select('id');
+    for (const r of data || []) created.plans.push(r.id);
+    const r = await upload('pm2', spec());
+    report.record('P2-daily-limit', r.status === 429 && /daily limit/i.test(r.body?.error || ''), `${r.status}: ${r.body?.error}`);
+  });
 }
 
 async function cleanup() {
+  fake.close();
   if (created.plans.length) await admin.from('ai_project_plans').delete().in('id', created.plans);
   if (created.tasks.length) await admin.from('tasks').delete().in('id', created.tasks);
   await admin.from('tasks').delete().like('name', `%${RUN}`);

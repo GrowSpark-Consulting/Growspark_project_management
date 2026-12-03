@@ -8,7 +8,7 @@
  *   A task is complete when every assignee has completed their part: the app then moves it to review (a manager can
  *   still set any status directly).
  */
-import { HttpError, assertValidAssignee, check, type ApiCtx, type ProjectAccess } from '@/lib/api/context';
+import { HttpError, assertValidAssignee, check, getProjectAccess, type ApiCtx, type ProjectAccess } from '@/lib/api/context';
 import { notify, getProjectManagerIds } from '@/lib/notify';
 import { normalizeStatus } from '@/lib/task-rules';
 import { afterTaskChange } from '@/lib/task-events';
@@ -65,6 +65,47 @@ export async function roleLevels(admin: any, userIds: string[]): Promise<Map<str
   }
   for (const p of (profiles || []) as any[]) if (p.is_superadmin) levels.set(p.id, 100);
   return levels;
+}
+
+/**
+ * The people the signed-in person may put on a task in this project: the project team with their role names.
+ * Read as the signed-in user, so row-level security applies. An assignee must be on the project team (the task API
+ * refuses anyone else). A superadmin gets the whole team; a project manager gets themselves and the people BELOW them
+ * in the role hierarchy (lower roles.hierarchy_level); anyone else gets only themselves. Used by the task dialog
+ * (GET /api/projects/[id]/assignable-people) and the AI planner's team check.
+ */
+export async function assignablePeople(ctx: ApiCtx, projectId: string): Promise<Array<{ id: string; name: string; roles: string[] }>> {
+  const db = ctx.supabase;
+  const { data: project, error } = await db.from('projects').select('id, account_id').eq('id', projectId).single();
+  if (error || !project) return [];
+
+  const people = new Map<string, { id: string; name: string; roles: string[] }>();
+  const { data: members } = await db.from('project_assignments')
+    .select('user_id, user_profiles!project_assignments_user_id_fkey ( id, name, email )')
+    .eq('project_id', projectId).is('removed_at', null);
+  for (const m of (members || []) as any[]) {
+    const p = m.user_profiles;
+    if (p?.id && !people.has(p.id)) people.set(p.id, { id: p.id, name: p.name || 'Unknown', roles: [] });
+  }
+
+  const ids = [...people.keys()];
+  if (ids.length) {
+    const { data: userRoles, error: rolesError } = await db.from('user_roles')
+      .select('user_id, roles!user_roles_role_id_fkey ( id, name )').in('user_id', ids);
+    if (!rolesError) for (const ur of (userRoles || []) as any[]) {
+      const person = people.get(ur.user_id);
+      const roleName = ur.roles?.name || 'No Role';
+      if (person && !person.roles.includes(roleName)) person.roles.push(roleName);
+    }
+  }
+  for (const person of people.values()) if (!person.roles.length) person.roles = ['Team Member'];
+  const everyone = [...people.values()];
+  if (ctx.isSuperadmin) return everyone;
+  const access = await getProjectAccess(ctx, projectId);
+  if (!access?.canManage) return everyone.filter((person) => person.id === ctx.userId);
+  const levels = await roleLevels(ctx.admin, [ctx.userId, ...everyone.map((p) => p.id)]);
+  const mine = levels.get(ctx.userId) ?? 0;
+  return everyone.filter((person) => person.id === ctx.userId || (levels.get(person.id) ?? 0) < mine);
 }
 
 /** Throws unless the signed-in person may put `candidates` on a task. */
