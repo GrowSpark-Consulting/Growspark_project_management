@@ -1,4 +1,5 @@
 import { ensureUserProfile } from './profile-loader';
+import { sessionKey, verifiedUsers } from './auth-cache';
 import { createServerClient } from '@supabase/ssr';
 import { createClient } from '@supabase/supabase-js';
 import { cookies } from 'next/headers';
@@ -185,6 +186,19 @@ export const createApiSupabaseClient = (request: NextRequest) => {
       },
     },
   });
+  // Many requests from one page share a session: answer getUser from a 30-second memory (lib/auth-cache.ts)
+  const key = sessionKey(cookieHeader, request.headers.get('authorization'));
+  if (key) {
+    const verify = client.auth.getUser.bind(client.auth);
+    (client.auth as any).getUser = async (jwt?: string) => {
+      if (jwt) return verify(jwt);
+      const known = verifiedUsers.get(key);
+      if (known) return { data: { user: known }, error: null };
+      const result = await verify();
+      if (result.data?.user && !result.error) verifiedUsers.set(key, result.data.user);
+      return result;
+    };
+  }
   if (isFrontendOnly()) return authOnly(client);
   return queryLayerEnabled() ? withQueryLayer(client, userRunner(client.auth)) : client;
 };

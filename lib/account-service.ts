@@ -420,158 +420,52 @@ class AccountService {
     }
   }
 
-  // Get accounts that a user has access to (through projects, membership, or as account manager)
+  /**
+   * Ids of the accounts a user reaches: as account manager, as a member, or through projects they created,
+   * lead or are assigned to. The five lookups run at the same time, then one more for the assigned projects'
+   * accounts (two database waits instead of eight one after another).
+   */
+  async getUserAccountIds(userId: string, supabaseClient?: AppSupabaseClient | null): Promise<string[]> {
+    try {
+      const supabase = supabaseClient as any;
+      if (!supabase) return [];
+      const [managed, memberships, created, led, assignments] = await Promise.all([
+        supabase.from('accounts').select('id').eq('account_manager_id', userId),
+        supabase.from('account_members').select('account_id').eq('user_id', userId),
+        supabase.from('projects').select('account_id').eq('created_by', userId),
+        supabase.from('projects').select('account_id').eq('assigned_user_id', userId),
+        supabase.from('project_assignments').select('project_id').eq('user_id', userId).is('removed_at', null),
+      ]);
+      if (managed.error) return [];
+      const ids = new Set<string>();
+      const add = (rows: any[] | null | undefined, key: string) => {
+        for (const row of rows || []) if (row?.[key]) ids.add(row[key]);
+      };
+      add(managed.data, 'id');
+      if (!memberships.error) add(memberships.data, 'account_id');
+      if (!created.error) add(created.data, 'account_id');
+      if (!led.error) add(led.data, 'account_id');
+      const projectIds = assignments.error ? [] : (assignments.data || []).map((a: any) => a.project_id).filter(Boolean);
+      if (projectIds.length > 0) {
+        const { data, error } = await supabase.from('projects').select('account_id').in('id', projectIds);
+        if (!error) add(data, 'account_id');
+      }
+      return [...ids];
+    } catch {
+      return [];
+    }
+  }
+
+  // Get accounts that a user has access to (through projects, membership, or as account manager), by name
   async getUserAccounts(userId: string, supabaseClient?: AppSupabaseClient | null): Promise<Account[]> {
     try {
-      const supabase = supabaseClient;
-      if (!supabase) {
-        return [];
-      }
-
-      // Get accounts where user is the account manager
-      const { data: managedAccounts, error: managedError } = await supabase
-        .from('accounts')
-        .select('*')
-        .eq('account_manager_id', userId)
-        .order('name');
-
-      if (managedError) {
-        return [];
-      }
-
-      // Get accounts where user is a member (via account_members table)
-      let memberAccounts: Account[] = [];
-      const { data: accountMemberships, error: membershipError } = await supabase
-        .from('account_members')
-        .select('account_id')
-        .eq('user_id', userId);
-
-      type AccountMembership = {
-        account_id: string;
-      };
-
-      if (membershipError && membershipError.code !== '42P01') {
-        // Continue - don't fail the whole query
-      } else if (accountMemberships && accountMemberships.length > 0) {
-        const typedMemberships = accountMemberships as unknown as AccountMembership[];
-        const memberAccountIds = typedMemberships.map((am:any) => am.account_id);
-
-        // Fetch the actual account data
-        const { data: memberAccountData, error: memberAccountDataError } = await supabase
-          .from('accounts')
-          .select('*')
-          .in('id', memberAccountIds);
-
-        if (!memberAccountDataError && memberAccountData) {
-          memberAccounts = memberAccountData as Account[];
-        }
-      }
-
-      // Get accounts where user has projects assigned (as creator)
-      type ProjectAccountId = {
-        account_id: string;
-      };
-
-      let createdProjectAccountIds: string[] = [];
-      const { data: createdProjects, error: createdProjectError } = await supabase
-        .from('projects')
-        .select('account_id')
-        .eq('created_by', userId);
-
-      if (!createdProjectError && createdProjects) {
-        const typedProjects = createdProjects as unknown as ProjectAccountId[];
-        createdProjectAccountIds = typedProjects.map((p:any) => p.account_id).filter(Boolean);
-      }
-
-      // Get accounts where user is assigned to projects (as assignee)
-      let assignedProjectAccountIds: string[] = [];
-      const { data: assignedProjects, error: assignedProjectError } = await supabase
-        .from('projects')
-        .select('account_id')
-        .eq('assigned_user_id', userId);
-
-      if (!assignedProjectError && assignedProjects) {
-        const typedAssigned = assignedProjects as unknown as ProjectAccountId[];
-        assignedProjectAccountIds = typedAssigned.map((p:any) => p.account_id).filter(Boolean);
-      }
-
-      // Get accounts via projects the user is assigned to
-      // First get project IDs from assignments, then query projects with account join
-      // This works because PM has VIEW_PROJECTS permission
-      let projectAssignmentAccounts: Account[] = [];
-      const { data: projectAssignments, error: projectAssignmentsError } = await supabase
-        .from('project_assignments')
-        .select('project_id')
-        .eq('user_id', userId)
-        .is('removed_at', null);
-
-      if (!projectAssignmentsError && projectAssignments && projectAssignments.length > 0) {
-        const projectIds = projectAssignments.map((pa: any) => pa.project_id).filter(Boolean);
-
-        // Now query projects directly - PM has VIEW_PROJECTS permission
-        // The accounts join should work from projects table
-        const { data: projects, error: projectsError } = await supabase
-          .from('projects')
-          .select(`
-            id,
-            account_id,
-            accounts(id, name, description, status, primary_contact_email, primary_contact_name, account_manager_id, service_tier, created_at, updated_at)
-          `)
-          .in('id', projectIds);
-
-        if (!projectsError && projects && projects.length > 0) {
-          // Extract account objects from projects
-          const accountsFromProjects = projects
-            .map((p: any) => {
-              const account = Array.isArray(p.accounts) ? p.accounts[0] : p.accounts;
-              return account;
-            })
-            .filter((a: any) => a && a.id);
-
-          // Deduplicate by account ID
-          const seenIds = new Set<string>();
-          projectAssignmentAccounts = accountsFromProjects.filter((a: any) => {
-            if (seenIds.has(a.id)) return false;
-            seenIds.add(a.id);
-            return true;
-          }) as Account[];
-        }
-      }
-
-      // Combine all accounts - use full account objects where available
-      const managedAccountsList = (managedAccounts || []) as Account[];
-      const memberAccountsList = (memberAccounts || []) as Account[];
-
-      // Start with accounts we already have as full objects
-      const allAccounts: Account[] = [
-        ...managedAccountsList,
-        ...memberAccountsList,
-        ...projectAssignmentAccounts
-      ];
-
-      // Get IDs of accounts we still need to fetch (from created/assigned project refs)
-      const existingIds = new Set(allAccounts.map(a => a.id));
-      const idsToFetch = [...createdProjectAccountIds, ...assignedProjectAccountIds]
-        .filter(id => id && !existingIds.has(id));
-
-      // Fetch remaining accounts if needed (may be blocked by RLS but try anyway)
-      if (idsToFetch.length > 0) {
-        const { data: additionalAccounts } = await supabase
-          .from('accounts')
-          .select('*')
-          .in('id', idsToFetch);
-
-        if (additionalAccounts) {
-          allAccounts.push(...(additionalAccounts as Account[]));
-        }
-      }
-
-      // Remove duplicates based on account ID
-      const uniqueAccounts = allAccounts.filter((account, index, self) =>
-        index === self.findIndex((a) => a.id === account.id)
-      );
-
-      return uniqueAccounts;
+      const supabase = supabaseClient as any;
+      if (!supabase) return [];
+      const ids = await this.getUserAccountIds(userId, supabase);
+      if (ids.length === 0) return [];
+      const { data, error } = await supabase.from('accounts').select('*').in('id', ids).order('name');
+      if (error) return [];
+      return (data || []) as Account[];
     } catch {
       return [];
     }

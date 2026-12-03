@@ -381,8 +381,12 @@ async function hasBasePermission(userProfile: UserWithRoles | null, permission: 
     return true;
   }
 
-  // If permissions weren't loaded in any role, fetch from database as fallback
-  const roleIds = userProfile.user_roles.map((ur: any) => ur.role_id).filter(Boolean);
+  // Fetch from the database only the roles whose permissions were not loaded. When every role was loaded
+  // and none grants it, the answer is already known (saves a database round trip on every denied check).
+  const roleIds = userProfile.user_roles
+    .filter((ur: any) => !ur.roles?.permissions)
+    .map((ur: any) => ur.role_id)
+    .filter(Boolean);
   if (roleIds.length === 0) {
     logger.debug('No valid role IDs found', { userId: userProfile.id, permission });
     return false;
@@ -693,6 +697,8 @@ export async function getUserPermissions(userProfile: UserWithRoles | null, supa
  * Clear the permission cache (useful after role changes)
  */
 export function clearPermissionCache(userId?: string) {
+  // Also forget the server's 30-second memory of this user's session and profile (lib/auth-cache.ts)
+  (globalThis as { __pmForgetUser?: (userId?: string) => void }).__pmForgetUser?.(userId);
   if (userId) {
     // Clear cache for specific user
     for (const key of permissionCache.keys()) {

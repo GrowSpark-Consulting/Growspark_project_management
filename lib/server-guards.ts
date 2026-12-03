@@ -18,6 +18,7 @@
  */
 
 import { NextRequest, NextResponse } from 'next/server';
+import { loadedProfiles } from './auth-cache';
 import { createServerSupabaseClient, createApiSupabaseClient, createAdminSupabaseClient } from './supabase-server';
 import { ensureUserProfile } from './profile-loader';
 import { UserWithRoles } from './rbac';
@@ -109,7 +110,10 @@ export async function requireAuthentication(request?: NextRequest): Promise<User
     
     // Get current user and session
     const { data: { user }, error: userError } = await supabase.auth.getUser();
-    const { data: { session }, error: sessionError } = await supabase.auth.getSession();
+    // The session itself is only used for debug logging
+    const { data: { session }, error: sessionError } = process.env.NODE_ENV === 'development'
+      ? await supabase.auth.getSession()
+      : ({ data: { session: null }, error: null } as { data: { session: { access_token?: string } | null }; error: { message?: string } | null });
     
     logger.debug('Auth check', {
       hasUser: !!user,
@@ -155,6 +159,9 @@ export async function requireAuthentication(request?: NextRequest): Promise<User
       `)
       .eq('id', user.id)
       .single();
+    // The profile with roles is reused for 30 seconds (lib/auth-cache.ts): one page makes many requests
+    const remembered = loadedProfiles.get(user.id);
+    if (remembered) return remembered as UserWithRoles;
     let { data: userProfile, error: profileError } = await loadProfile();
     // No profile yet (sign-in from Auth without the old auth.users trigger): create the plain one
     if (profileError?.code === 'PGRST116' && (await ensureUserProfile(createAdminSupabaseClient(), user))) {
@@ -198,6 +205,7 @@ export async function requireAuthentication(request?: NextRequest): Promise<User
     // Departments the user was added to directly (separate query: never blocks the request)
     (userProfile as { department_members?: unknown }).department_members = await loadDirectMemberships(supabase, user.id);
 
+    loadedProfiles.set(user.id, userProfile);
     return userProfile as unknown as UserWithRoles;
   } catch (error: unknown) {
     if (error instanceof AuthenticationError || error instanceof ForbiddenError) {

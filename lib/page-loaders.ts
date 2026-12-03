@@ -111,16 +111,18 @@ type Accounts = Awaited<ReturnType<typeof accountService.getAllAccounts>>;
  */
 export async function accountsPage(params?: URLSearchParams): Promise<PageOutcome<{ userProfile: Profile; isAdminLevel: boolean; accounts: Accounts; pagination?: PageInfo; q?: string }>> {
   // Server-side Supabase client with auth first (needed for permission checks)
-  const supabase = await createServerSupabase();
+  const [supabase, userProfile] = await Promise.all([createServerSupabase(), getCurrentUserProfileServer()]);
   if (!supabase) return denied('database');
-  const userProfile = await getCurrentUserProfileServer();
   if (!userProfile) return denied('login');
 
-  // VIEW_ACCOUNTS, MANAGE_ACCOUNTS, or account manager
-  if (!(await canViewAccounts(userProfile, supabase))) return denied('forbidden');
-
-  // Admin-level access (can manage all accounts)
-  const adminLevel = isSuperadmin(userProfile) || await canManageAccounts(userProfile, supabase);
+  // VIEW_ACCOUNTS, MANAGE_ACCOUNTS, or account manager; and admin-level access (can manage all accounts).
+  // Both checks run at the same time.
+  const [canView, canManage] = await Promise.all([
+    canViewAccounts(userProfile, supabase),
+    isSuperadmin(userProfile) ? Promise.resolve(true) : canManageAccounts(userProfile, supabase),
+  ]);
+  if (!canView) return denied('forbidden');
+  const adminLevel = canManage;
 
   // Admin client for reads; the permission checks above decide what is shown
   const adminClient = createAdminSupabaseClient();
@@ -129,7 +131,7 @@ export async function accountsPage(params?: URLSearchParams): Promise<PageOutcom
     const q = searchTerm(params);
     // Who sees what: everything at admin level, otherwise the accounts they manage or belong to
     let ids: string[] | null = null;
-    if (!adminLevel) ids = (await accountService.getUserAccounts((userProfile as any).id, adminClient)).map((a: any) => a.id);
+    if (!adminLevel) ids = await accountService.getUserAccountIds((userProfile as any).id, adminClient);
     if (ids && ids.length === 0) return ok({ userProfile, isAdminLevel: adminLevel, accounts: [], pagination: pageInfo(page, 0), q });
     let query = (adminClient as any).from('accounts').select('*', { count: 'exact' });
     if (ids) query = query.in('id', ids);
