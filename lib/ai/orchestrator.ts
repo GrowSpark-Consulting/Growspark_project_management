@@ -67,7 +67,8 @@ function mergeEntities(list: Entity[]): Entity[] {
 const TOOL_GROUPS: Array<[RegExp, string[]]> = [
   [/\b(team|people|person|employee|member|overload|capacity|workload|available|busy|perform|complet|department|who)\w*/, ['team_workload', 'department_workload', 'person_workload', 'performance', 'manager_summary']],
   [/\b(risk|delay|late|behind|track|block|depend|milestone|timeline|schedule|deadline|due|finish|overdue)\w*/, ['project_risks', 'project_timeline', 'dependencies', 'deadlines', 'tasks', 'project_summary']],
-  [/\b(summar|overview|focus|priorit|attention|today|week|report|status|progress|happening)\w*/, ['manager_summary', 'overview', 'project_summary', 'tasks', 'deadlines']],
+  [/\b(summar|overview|focus|priorit|attention|today|week|report|status|progress|happening)\w*/, ['manager_summary', 'overview', 'project_summary', 'tasks', 'deadlines', 'weekly_report']],
+  [/\b(compar|versus|vs|differ|better|worse)\w*/, ['compare_projects', 'project_summary']],
   [/\b(change|happen|activity|update|recent)\w*/, ['recent_activity']],
 ];
 function toolsFor(message: string, remembered: Entity[]) {
@@ -174,6 +175,21 @@ export async function ask(ctx: ApiCtx, input: { conversationId?: string | null; 
       if (await countToday(ctx, 'direct', ctx.userId) >= LIMITS.directPerUser()) throw new HttpError(429, 'Daily question limit reached. It resets tomorrow.');
       const args: Record<string, unknown> = { ...routed.args };
       let notice: string | undefined;
+      if (routed.projects?.length) {
+        // Comparisons: every named project must be one the user can see
+        const ids: string[] = [];
+        for (const name of routed.projects) {
+          const found = await find(ctx, scope, name);
+          const project = found.projects.find((x) => x.name.toLowerCase() === name) || found.projects[0];
+          if (!project) {
+            answer = empty('refused', 'Not found', `I couldn't find "${name}" among the projects you can see.`);
+            usage = { ...usage, kind: 'refused' };
+            break;
+          }
+          ids.push(project.id);
+        }
+        args.project_ids = ids;
+      }
       if (routed.target) {
         const found = await find(ctx, scope, routed.target.name);
         const pick = (list: Array<{ id: string; name: string }>) => list.find((x) => x.name.toLowerCase() === routed.target!.name) || list[0];

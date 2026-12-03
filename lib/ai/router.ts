@@ -7,10 +7,12 @@
 import type { TaskFilter } from '@/lib/ai/insights';
 
 export type Route = {
-  tool: 'tasks' | 'deadlines' | 'overview' | 'project_summary' | 'person_workload' | 'project_risks' | 'project_timeline' | 'recent_activity' | 'dependencies' | 'team_workload' | 'department_workload' | 'performance';
+  tool: 'tasks' | 'deadlines' | 'overview' | 'project_summary' | 'person_workload' | 'project_risks' | 'project_timeline' | 'recent_activity' | 'dependencies' | 'team_workload' | 'department_workload' | 'performance' | 'weekly_report' | 'compare_projects';
   args: Record<string, unknown>;
   /** A name to resolve with `find` before running the tool */
   target?: { name: string; kind: 'project' | 'person' | 'any' };
+  /** Several project names to resolve (comparisons) */
+  projects?: string[];
 };
 
 const AI_WORDS = /\b(why|who|should|recommend|suggest|advice|advise|summar\w*|explain|compare|comparison|focus|bottleneck\w*|attention|intervene|intervention|prioriti[sz]\w*|top priorities|improve|plan|forecast|predict|may miss|on track|biggest|most|least|report|overloaded|distribution|available for|employees?|team members?)\b/;
@@ -41,6 +43,19 @@ export function routeQuestion(message: string): Route | null {
   if (!q || PRONOUNS.test(q)) return null;
   const team = teamRoute(q);
   if (team) return team;
+  // "Compare Website Redesign and Internal Tools" (2 to 4 projects)
+  const cmp = q.match(/^(?:please )?compare (?:the )?(?:projects? )?(.+)$/);
+  if (cmp && !/\b(why|should|recommend)\b/.test(q)) {
+    const parts = cmp[1].split(/\s*(?:,|\band\b|\bwith\b|\bvs\.?|\bversus\b|\bto\b)\s*/).map((x) => cleanName(x)).filter(Boolean);
+    if (parts.length >= 2 && parts.length <= 4) return { tool: 'compare_projects', args: {}, projects: parts };
+  }
+  // Weekly report, optionally for one project
+  if (/\b(weekly (report|summary|update|review)|week in review|report for (this|the|last) week)\b/.test(q) && !/\b(why|should|recommend)\b/.test(q)) {
+    const ref = q.match(/\b(?:for|on|of) (?:the )?(?:project )?([a-z0-9][\w &.'-]{1,60})$/);
+    const name = ref ? cleanName(ref[1]) : '';
+    if (name && !/^(this|last|the|my team|the team|team|everyone|my projects|all projects)\b/.test(name)) return { tool: 'weekly_report', args: {}, target: { name, kind: 'project' } };
+    return { tool: 'weekly_report', args: {} };
+  }
   if (AI_WORDS.test(q)) return null;
   const mentionsTasks = /\btasks?\b|\bwork items?\b/.test(q);
   const mentionsProjects = /\bprojects?\b/.test(q);

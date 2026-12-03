@@ -55,7 +55,7 @@ async function projectsIn(ctx: ApiCtx, scope: AiScope) {
 async function tasksIn(ctx: ApiCtx, projectIds: string[]) {
   if (!projectIds.length) return [] as any[];
   const { data } = await ctx.admin.from('tasks')
-    .select('id, name, status, priority, due_date, project_id, parent_task_id, assigned_to, updated_at, estimated_hours, completed_at')
+    .select('id, name, status, priority, due_date, project_id, parent_task_id, assigned_to, updated_at, created_at, estimated_hours, completed_at')
     .in('project_id', projectIds).limit(5000);
   return (data || []) as any[];
 }
@@ -577,4 +577,56 @@ export async function managerSummary(ctx: ApiCtx, scope: AiScope) {
     waiting_for_review: review.total,
     last_7_days: { created: activity.created, completed: activity.completed, changes: Object.values(activity.counts).reduce((a: number, b: any) => a + Number(b), 0) },
   };
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Phase 5: weekly report, project comparison
+// ---------------------------------------------------------------------------------------------------------------
+export async function weeklyReport(ctx: ApiCtx, scope: AiScope, args: { project_id?: string }) {
+  if (args.project_id && !scope.projectIds.includes(args.project_id)) throw new OutOfScope('That project was');
+  const t = today(); const since = addDays(t, -7); const next = addDays(t, 7);
+  const ids = args.project_id ? [args.project_id] : scope.projectIds;
+  const [tasks, projects, ms, risks] = await Promise.all([
+    tasksIn(ctx, ids),
+    projectsIn(ctx, scope),
+    ids.length ? ctx.admin.from('milestones').select('name, date, status, completed_at, project_id').in('project_id', ids).gte('date', since).lte('date', next) : Promise.resolve({ data: [] }),
+    projectRisks(ctx, scope, args.project_id),
+  ]);
+  const pname = new Map(projects.map((p) => [p.id, p.name]));
+  const byTask = await assigneeIdsByTask(ctx.admin, tasks.map((x) => x.id));
+  const done = tasks.filter((x) => isDone(x.status) && x.completed_at && x.completed_at.slice(0, 10) >= since).sort((a, b) => b.completed_at.localeCompare(a.completed_at));
+  const created = tasks.filter((x) => x.created_at && String(x.created_at).slice(0, 10) >= since).length;
+  const open = tasks.filter((x) => !isDone(x.status));
+  const overdue = open.filter((x) => x.due_date && x.due_date.slice(0, 10) < t).sort((a, b) => a.due_date.localeCompare(b.due_date));
+  const dueNext = open.filter((x) => x.due_date && x.due_date.slice(0, 10) >= t && x.due_date.slice(0, 10) <= next).sort((a, b) => a.due_date.localeCompare(b.due_date));
+  const nm = await names(ctx, [...done.slice(0, 10), ...overdue.slice(0, 5), ...dueNext.slice(0, 8)].flatMap((x) => people(byTask, x)));
+  const row = (x: any) => ({ id: x.id, name: x.name, project_id: x.project_id, project: pname.get(x.project_id) || 'Project', due_date: x.due_date ? x.due_date.slice(0, 10) : null, priority: x.priority, status: normalizeStatus(x.status), assignees: people(byTask, x).map((id) => nm.get(id) || 'Team member') });
+  const milestones = ((ms.data || []) as any[]).map((m) => {
+    const isComplete = !!m.completed_at || m.status === 'completed' || m.status === 'done';
+    return { name: m.name, date: String(m.date).slice(0, 10), project: pname.get(m.project_id) || 'Project', state: isComplete ? 'done' : String(m.date).slice(0, 10) < t ? 'missed' : 'coming up' };
+  });
+  return {
+    from: since, to: t, project: args.project_id ? pname.get(args.project_id) || null : null,
+    completed_count: done.length, created_count: created, overdue_count: overdue.length, due_next_week_count: dueNext.length,
+    completed: done.slice(0, 10).map(row), overdue: overdue.slice(0, 5).map(row), due_next_week: dueNext.slice(0, 8).map(row),
+    milestones, top_risks: risks.projects.filter((p) => p.reasons.length).slice(0, 3).map((p) => ({ id: p.id, name: p.name, level: p.level, reasons: p.reasons })),
+  };
+}
+
+export async function compareProjects(ctx: ApiCtx, scope: AiScope, projectIds: string[]) {
+  const unique = [...new Set(projectIds)].slice(0, 4);
+  for (const id of unique) if (!scope.projectIds.includes(id)) throw new OutOfScope('One of those projects was');
+  const rows = await Promise.all(unique.map(async (id) => {
+    const [summary, risk] = await Promise.all([projectSummary(ctx, scope, id), projectRisks(ctx, scope, id)]);
+    const r = risk.projects[0];
+    return {
+      id, name: summary.project.name, status: summary.project.status, progress_percent: summary.progress_percent,
+      schedule_elapsed_percent: summary.schedule_elapsed_percent, days_left: summary.days_left,
+      tasks_total: summary.tasks.total, overdue: summary.tasks.overdue, unassigned_open: summary.tasks.unassigned_open,
+      milestones_done: summary.milestones.done, milestones_pending: summary.milestones.pending, milestones_overdue: summary.milestones.overdue.length,
+      open_risks: summary.open_risks.length, risk_level: r?.level || 'none', risk_reasons: r?.reasons || [],
+      hours_logged: summary.hours.logged, hours_estimated: summary.hours.estimated, team_size: summary.team_size,
+    };
+  }));
+  return { projects: rows };
 }

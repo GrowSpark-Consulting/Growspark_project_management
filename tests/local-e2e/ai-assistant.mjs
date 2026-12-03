@@ -205,7 +205,7 @@ async function main() {
     const a = answerOf(r);
     report.record('AI-summary', r.status === 200 && a?.kind === 'model' && a?.facts?.length > 0 && a?.analysis?.[0] === 'The project has overdue work.' && a?.recommendations?.length === 1, 'facts from the tools, analysis and recommendations from the model, kept apart');
     const last = seen[seen.length - 1];
-    const ALL = ['deadlines', 'department_workload', 'dependencies', 'find', 'manager_summary', 'overview', 'performance', 'person_workload', 'project_risks', 'project_summary', 'project_timeline', 'recent_activity', 'tasks', 'team_workload'];
+    const ALL = ['compare_projects', 'deadlines', 'department_workload', 'dependencies', 'find', 'manager_summary', 'overview', 'performance', 'person_workload', 'project_risks', 'project_summary', 'project_timeline', 'recent_activity', 'tasks', 'team_workload', 'weekly_report'];
     const offered = (last.tools || []).map((t) => t.function.name);
     report.record('AI-tools-offered', offered.every((n) => ALL.includes(n)) && offered.includes('find') && offered.includes('project_summary') && offered.length < ALL.length, `only read-only tools that fit the question: ${offered.length} of ${ALL.length}`);
     report.record('AI-no-sql', !JSON.stringify(last).toLowerCase().includes('select ') && !JSON.stringify(last).includes('DATABASE_URL'), 'no SQL or connection details sent to the provider');
@@ -242,6 +242,26 @@ async function main() {
   await step('AI-nodata', async () => {
     const a = answerOf(await askAi('pm', 'Should we hire more people? (scenario nodata)'));
     report.record('AI-nodata', a?.notice === "I don't have enough data to answer this accurately.", a?.notice);
+  });
+
+  report.start('Phase 5: weekly report, comparison, history');
+  await step('P5-weekly', async () => {
+    const mine = answerOf(await askAi('pm', 'Give me a weekly report'));
+    const theirs = answerOf(await askAi('pm2', 'Weekly report for Website Redesign'));
+    report.record('P5-weekly', mine?.kind === 'direct' && /^Weekly report/.test(mine?.title || '') && mine?.facts?.[0]?.type === 'stats', mine?.title);
+    report.record('P5-weekly-other', theirs?.kind === 'refused', "pm2 asking for pm's project report: not found");
+  });
+  await step('P5-compare', async () => {
+    const a = answerOf(await askAi('pm', 'Compare Website Redesign and Internal Tools'));
+    const cols = a?.facts?.[0]?.columns || [];
+    report.record('P5-compare', a?.kind === 'direct' && cols.length === 3 && cols.includes('Website Redesign (E2E)') && cols.includes('Internal Tools (E2E)'), `columns: ${cols.join(' | ')}`);
+    const x = answerOf(await askAi('pm', 'Compare Website Redesign vs Globex Portal'));
+    report.record('P5-compare-other', x?.kind === 'refused' && !text(x).includes('Globex Portal (E2E)'), "a project the user can't see is not compared");
+  });
+  await step('P5-history', async () => {
+    const list = payload(await api('pm', 'GET', '/api/ai/conversations')) || [];
+    const one = list[0] ? payload(await api('pm', 'GET', `/api/ai/conversations/${list[0].id}`)) : null;
+    report.record('P5-history', list.length > 0 && (one?.messages || []).length >= 2, `${list.length} conversations; the latest has ${(one?.messages || []).length} messages`);
   });
 
   report.start('Phase 4: pacing, cache, usage page');
@@ -307,6 +327,9 @@ async function main() {
     await sa.page.getByRole('button', { name: 'What tasks are overdue?' }).click();
     const shown = await sa.page.getByTestId('ai-answer').getByText('From the database').waitFor({ timeout: 30000 }).then(() => true).catch(() => false);
     report.record('UI-answer', shown, 'super admin: suggestion answered with the "From the database" label');
+    await sa.page.getByTestId('ai-history').click();
+    const listed = await sa.page.getByTestId('ai-history-list').getByText('What tasks are overdue?').first().waitFor({ timeout: 15000 }).then(() => true).catch(() => false);
+    report.record('UI-history', listed, 'History lists the conversation');
     await sa.ctx.close();
     const emp = await login(PERSONAS.emp1.email);
     report.record('UI-employee-hidden', (await emp.page.getByTestId('ai-open').count()) === 0, 'no assistant button for employees');

@@ -6,7 +6,7 @@
  */
 import { z } from 'zod';
 import type { ApiCtx } from '@/lib/api/context';
-import { find, projectSummary, taskList, deadlines, overview, personWorkload, projectRisks, projectTimeline, recentActivity, blockingDependencies, teamWorkload, departmentWorkload, performance, managerSummary, TASK_FILTERS, type AiScope } from '@/lib/ai/insights';
+import { find, projectSummary, taskList, deadlines, overview, personWorkload, projectRisks, projectTimeline, recentActivity, blockingDependencies, teamWorkload, departmentWorkload, performance, managerSummary, weeklyReport, compareProjects, TASK_FILTERS, type AiScope } from '@/lib/ai/insights';
 import type { Block, Entity, ToolOutput } from '@/lib/ai/types';
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
@@ -306,6 +306,60 @@ export const TOOLS: ToolDef[] = [
       if (d.top_risks.length) facts.push({ type: 'table', columns: ['Top risk', 'Level', 'Why'], rows: d.top_risks.map((r: any) => [{ text: r.name }, { text: r.level }, { text: r.reasons.join('; ') }]) });
       if (d.needs_attention.length) facts.push({ type: 'table', columns: ['Needs attention', 'Why'], rows: d.needs_attention.map((p: any) => [{ text: p.name }, { text: p.reasons.join('; ') }]) });
       return { title: d.scope === 'organisation' ? 'Organisation summary' : 'Your team and projects', data: d, facts, calculated: [`Task completion rate: ${d.tasks.completion_rate_percent}%`], entities: [] };
+    },
+  },
+  {
+    name: 'weekly_report',
+    description: 'The last 7 days and the next 7: tasks completed and created, overdue now, due next week, milestones, top risks; optionally one project.',
+    parameters: { type: 'object', properties: { project_id: { type: 'string' } } },
+    args: z.object({ project_id: uuid.optional() }),
+    run: async (ctx, scope, a) => {
+      const d = await weeklyReport(ctx, scope, a);
+      const entities: Entity[] = [];
+      const facts: Block[] = [{ type: 'stats', items: [
+        { label: 'Completed in the last 7 days', value: String(d.completed_count) },
+        { label: 'Created in the last 7 days', value: String(d.created_count) },
+        { label: 'Overdue now', value: String(d.overdue_count) },
+        { label: 'Due in the next 7 days', value: String(d.due_next_week_count) },
+      ] }];
+      if (d.completed.length) facts.push({ ...taskTable(d.completed.map((x: any) => ({ ...x, status: 'done' })), entities), columns: ['Completed', 'Project', 'Due', 'Priority', 'Status', 'By'] } as Block);
+      if (d.due_next_week.length) facts.push({ ...taskTable(d.due_next_week, entities), columns: ['Due next week', 'Project', 'Due', 'Priority', 'Status', 'Assigned to'] } as Block);
+      if (d.overdue.length) facts.push({ ...taskTable(d.overdue, entities), columns: ['Overdue', 'Project', 'Due', 'Priority', 'Status', 'Assigned to'] } as Block);
+      if (d.milestones.length) facts.push({ type: 'table', columns: ['Milestone', 'Project', 'Date', 'State'], rows: d.milestones.map((m: any) => [{ text: m.name }, { text: m.project }, { text: m.date }, { text: m.state }]) });
+      if (d.top_risks.length) {
+        for (const p of d.top_risks) entities.push({ type: 'project', id: p.id, label: p.name, href: projectLink(p.id) });
+        facts.push({ type: 'table', columns: ['Top risk', 'Level', 'Why'], rows: d.top_risks.map((p: any) => [{ text: p.name, href: projectLink(p.id) }, { text: p.level }, { text: p.reasons.join('; ') }]) });
+      }
+      return { title: `Weekly report${d.project ? `: ${d.project}` : ''} (${d.from} to ${d.to})`, data: d, facts, calculated: [], entities };
+    },
+  },
+  {
+    name: 'compare_projects',
+    description: 'Side-by-side comparison of 2 to 4 projects: progress, schedule, overdue work, milestones, risks, hours.',
+    parameters: { type: 'object', properties: { project_ids: { type: 'array', items: { type: 'string' }, minItems: 2, maxItems: 4 } }, required: ['project_ids'] },
+    args: z.object({ project_ids: z.array(uuid).min(2).max(4) }),
+    run: async (ctx, scope, a) => {
+      const d = await compareProjects(ctx, scope, a.project_ids);
+      const entities: Entity[] = d.projects.map((p: any) => ({ type: 'project' as const, id: p.id, label: p.name, href: projectLink(p.id) }));
+      const metric = (label: string, f: (p: any) => string) => [{ text: label }, ...d.projects.map((p: any) => ({ text: f(p) }))];
+      const facts: Block[] = [{
+        type: 'table',
+        columns: ['', ...d.projects.map((p: any) => p.name)],
+        rows: [
+          metric('Status', (p) => String(p.status || '-').replace('_', ' ')),
+          metric('Progress', (p) => `${p.progress_percent}%`),
+          metric('Schedule elapsed', (p) => (p.schedule_elapsed_percent == null ? '-' : `${p.schedule_elapsed_percent}%`)),
+          metric('Days left', (p) => (p.days_left == null ? '-' : p.days_left >= 0 ? String(p.days_left) : `${-p.days_left} past end`)),
+          metric('Tasks (overdue)', (p) => `${p.tasks_total} (${p.overdue})`),
+          metric('Unassigned open tasks', (p) => String(p.unassigned_open)),
+          metric('Milestones done / pending', (p) => `${p.milestones_done} / ${p.milestones_pending}${p.milestones_overdue ? ` (${p.milestones_overdue} overdue)` : ''}`),
+          metric('Risk level', (p) => p.risk_level),
+          metric('Open risks logged', (p) => String(p.open_risks)),
+          metric('Hours logged', (p) => `${p.hours_logged}h${p.hours_estimated != null ? ` of ${p.hours_estimated}h` : ''}`),
+          metric('Team', (p) => String(p.team_size)),
+        ],
+      }];
+      return { title: `Comparison: ${d.projects.map((p: any) => p.name).join(' vs ')}`, data: d, facts, calculated: ['Progress = top-level tasks done; risk level from the risk rules'], entities };
     },
   },
 ];

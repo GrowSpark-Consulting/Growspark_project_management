@@ -2,7 +2,7 @@
 
 import { useEffect, useRef, useState } from 'react';
 import Link from 'next/link';
-import { Bot, Maximize2, Minimize2, Plus, RotateCcw, Send, X } from 'lucide-react';
+import { Bot, History, Maximize2, Minimize2, Plus, RotateCcw, Send, Trash2, X } from 'lucide-react';
 import { useAuth } from '@/lib/hooks/useAuth';
 import { profilePermissions, isSuperadminProfile } from '@/lib/portal';
 import type { AiAnswer, Block } from '@/lib/ai/types';
@@ -16,7 +16,8 @@ const SUGGESTIONS = {
   manager: ['Give me an overview of my projects', 'What tasks are overdue?', 'What tasks are due this week?', 'Which tasks are waiting for review?', 'What should my team focus on today?'],
 };
 
-type Msg = { role: 'user'; text: string } | { role: 'assistant'; answer: AiAnswer } | { role: 'error'; text: string; retry: string };
+type Msg = { role: 'user'; text: string } | { role: 'assistant'; answer: AiAnswer } | { role: 'saved'; text: string } | { role: 'error'; text: string; retry: string };
+type Conversation = { id: string; title: string; updated_at: string };
 
 function Blocks({ blocks }: { blocks: Block[] }) {
   return (
@@ -81,6 +82,8 @@ export function AssistantPanel() {
   const [conversationId, setConversationId] = useState<string | null>(null);
   const [text, setText] = useState('');
   const [busy, setBusy] = useState(false);
+  const [view, setView] = useState<'chat' | 'history'>('chat');
+  const [history, setHistory] = useState<Conversation[] | null>(null);
   const endRef = useRef<HTMLDivElement>(null);
   useEffect(() => { endRef.current?.scrollIntoView({ block: 'end' }); }, [messages, busy]);
 
@@ -111,7 +114,33 @@ export function AssistantPanel() {
     }
   };
 
-  const reset = () => { setMessages([]); setConversationId(null); };
+  const reset = () => { setMessages([]); setConversationId(null); setView('chat'); };
+
+  // Past conversations: open one to read it (answers are kept as short summaries) and carry on, or delete it
+  const showHistory = async () => {
+    setView('history'); setHistory(null);
+    try {
+      const res = await fetch('/api/ai/conversations');
+      const body = await res.json();
+      setHistory(res.ok ? body.data || [] : []);
+    } catch { setHistory([]); }
+  };
+  const openConversation = async (id: string) => {
+    try {
+      const res = await fetch(`/api/ai/conversations/${id}`);
+      const body = await res.json();
+      if (!res.ok) throw new Error(body?.error || 'Could not open the conversation');
+      setMessages((body.data.messages || []).map((m: any) => (m.role === 'user' ? { role: 'user', text: m.content } : { role: 'saved', text: m.content })));
+      setConversationId(id); setView('chat');
+    } catch (e) {
+      setMessages([{ role: 'error', text: (e as Error).message, retry: '' }]); setView('chat');
+    }
+  };
+  const deleteConversation = async (id: string) => {
+    await fetch(`/api/ai/conversations/${id}`, { method: 'DELETE' }).catch(() => null);
+    if (id === conversationId) reset();
+    setHistory((h) => (h || []).filter((c) => c.id !== id));
+  };
   const suggestions = superadmin ? SUGGESTIONS.superadmin : SUGGESTIONS.manager;
 
   return (
@@ -137,11 +166,33 @@ export function AssistantPanel() {
               <div className="text-sm font-semibold">Project assistant</div>
               <div className="text-[11px] text-gray-500">Read-only. Answers only from projects you can see.</div>
             </div>
+            <button type="button" onClick={showHistory} className="rounded p-1.5 hover:bg-gray-100" aria-label="Conversation history" title="History" data-testid="ai-history"><History className="h-4 w-4" /></button>
             <button type="button" onClick={reset} className="rounded p-1.5 hover:bg-gray-100" aria-label="New conversation" title="New conversation"><Plus className="h-4 w-4" /></button>
             <button type="button" onClick={() => setWide((w) => !w)} className="hidden rounded p-1.5 hover:bg-gray-100 sm:block" aria-label={wide ? 'Smaller' : 'Larger'}>{wide ? <Minimize2 className="h-4 w-4" /> : <Maximize2 className="h-4 w-4" />}</button>
             <button type="button" onClick={() => setOpen(false)} className="rounded p-1.5 hover:bg-gray-100" aria-label="Close"><X className="h-4 w-4" /></button>
           </div>
 
+          {view === 'history' ? (
+            <div className="flex-1 overflow-y-auto p-3" data-testid="ai-history-list">
+              <div className="mb-2 flex items-center justify-between">
+                <div className="text-sm font-semibold">Your conversations</div>
+                <button type="button" onClick={() => setView('chat')} className="text-xs text-primary hover:underline">Back to chat</button>
+              </div>
+              {history === null && <p className="text-sm text-gray-500">Loading…</p>}
+              {history?.length === 0 && <p className="text-sm text-gray-500">No conversations yet. They are kept for 90 days.</p>}
+              <ul className="space-y-1">
+                {(history || []).map((c) => (
+                  <li key={c.id} className="flex items-center gap-2 rounded border px-2 py-1.5 hover:bg-gray-50">
+                    <button type="button" onClick={() => openConversation(c.id)} className="min-w-0 flex-1 text-left">
+                      <div className="truncate text-sm">{c.title}</div>
+                      <div className="text-[11px] text-gray-500">{new Date(c.updated_at).toLocaleString()}</div>
+                    </button>
+                    <button type="button" onClick={() => deleteConversation(c.id)} className="rounded p-1 text-gray-500 hover:bg-gray-100 hover:text-red-600" aria-label={`Delete ${c.title}`}><Trash2 className="h-4 w-4" /></button>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          ) : (
           <div className="flex-1 space-y-3 overflow-y-auto p-3">
             {messages.length === 0 && (
               <div className="space-y-2">
@@ -158,16 +209,22 @@ export function AssistantPanel() {
                 <div key={i} className="ml-8 rounded-lg bg-primary/10 px-3 py-2 text-sm">{m.text}</div>
               ) : m.role === 'assistant' ? (
                 <div key={i} className="mr-2 rounded-lg border px-3 py-2"><AnswerView a={m.answer} /></div>
+              ) : m.role === 'saved' ? (
+                <div key={i} className="mr-2 rounded-lg border bg-gray-50 px-3 py-2">
+                  <div className="mb-1 text-[11px] font-semibold text-gray-500">Saved summary of the answer</div>
+                  <p className="whitespace-pre-wrap text-sm text-gray-800">{m.text}</p>
+                </div>
               ) : (
                 <div key={i} className="mr-2 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-800" role="alert">
                   {m.text}
-                  <button type="button" onClick={() => ask(m.retry)} className="ml-2 inline-flex items-center gap-1 font-medium underline"><RotateCcw className="h-3.5 w-3.5" />Try again</button>
+                  {m.retry && <button type="button" onClick={() => ask(m.retry)} className="ml-2 inline-flex items-center gap-1 font-medium underline"><RotateCcw className="h-3.5 w-3.5" />Try again</button>}
                 </div>
               )
             ))}
             {busy && <div className="text-sm text-gray-500" aria-live="polite">Looking at your projects…</div>}
             <div ref={endRef} />
           </div>
+          )}
 
           <form className="flex items-end gap-2 border-t p-2" onSubmit={(e) => { e.preventDefault(); ask(text); }}>
             <textarea
