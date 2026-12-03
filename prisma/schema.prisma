@@ -1167,3 +1167,27 @@ model ai_usage {
   @@index([user_id, created_at(sort: Desc)])
   @@index([created_at(sort: Desc)])
 }
+
+/// AI Project Planner: one planning session (inputs, progress, requirements found, the editable task draft as JSON,
+/// warnings, and after approval the id of each created task). See migration 20261203000000_ai_project_planner.
+/// This model contains row level security and requires additional setup for migrations. Visit https://pris.ly/d/row-level-security for more info.
+model ai_project_plans {
+  id          String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  project_id  String    @db.Uuid
+  created_by  String    @db.Uuid
+  status      String    @default("generating")
+  stage       String?
+  error       String?
+  inputs      Json      @default("{}")
+  source      Json      @default("{}")
+  analysis    Json      @default("{}")
+  tasks       Json      @default("[]")
+  warnings    Json      @default("[]")
+  approved_by String?   @db.Uuid
+  approved_at DateTime? @db.Timestamptz(6)
+  created_at  DateTime  @default(now()) @db.Timestamptz(6)
+  updated_at  DateTime  @default(now()) @db.Timestamptz(6)
+
+  @@index([created_by, created_at(sort: Desc)], map: "ai_project_plans_owner_idx")
+  @@index([project_id], map: "ai_project_plans_project_idx")
+}

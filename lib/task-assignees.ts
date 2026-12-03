@@ -88,9 +88,10 @@ export async function assertCanAssign(ctx: ApiCtx, access: ProjectAccess, projec
 
 /**
  * Make the task's assignees exactly `nextIds`: add the new people, remove the ones left out. Employees may only add or
- * remove themselves; the hierarchy rule applies to everyone added. Notifies the people added and removed.
+ * remove themselves; the hierarchy rule applies to everyone added. Notifies the people added and removed, unless
+ * opts.notify is false (a caller creating many tasks at once sends one summary notice per person instead).
  */
-export async function setTaskAssignees(ctx: ApiCtx, task: any, access: ProjectAccess, nextIds: string[]) {
+export async function setTaskAssignees(ctx: ApiCtx, task: any, access: ProjectAccess, nextIds: string[], opts: { notify?: boolean } = {}) {
   const wanted = [...new Set(nextIds)];
   if (wanted.length > MAX_ASSIGNEES) throw new HttpError(400, `A task can have at most ${MAX_ASSIGNEES} assignees`);
   const current = (await listAssignees(ctx.admin, [task.id])).get(task.id) || [];
@@ -115,6 +116,7 @@ export async function setTaskAssignees(ctx: ApiCtx, task: any, access: ProjectAc
     ...toRemove.map((id) => ({ task_id: task.id, project_id: task.project_id, actor_id: ctx.userId, action: 'assignee_removed', from_value: id })),
   ];
   await ctx.admin.from('task_activity').insert(activity);
+  if (opts.notify === false) return { added: toAdd, removed: toRemove };
 
   const link = `/projects/${task.project_id}?task=${task.id}`;
   const actor = ctx.user?.name || 'Someone';
