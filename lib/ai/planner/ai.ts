@@ -71,6 +71,7 @@ async function send(cc: CallContext, messages: any[], maxTokens: number): Promis
       // Groq refuses a reply that is not valid JSON in JSON mode with 400: treated like an unusable answer
       if (e instanceof ProviderError && e.status === 400) throw new UnusableAnswer('the reply was not valid JSON');
       if (e instanceof ProviderError && e.status === 429) throw new PlannerStepError('The AI is busy right now (rate limit). Retry in a few minutes.');
+      if (e instanceof ProviderError && e.status === 413) throw new PlannerStepError("The request is larger than the AI's per-minute limit. Upload a shorter document.", false);
       if (e instanceof ProviderError) throw new PlannerStepError('The AI service did not answer. Retry in a few minutes.');
       throw e;
     }

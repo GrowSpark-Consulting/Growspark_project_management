@@ -3,6 +3,7 @@
  * unknown keys are dropped, text is trimmed and shortened, lists are capped. Nothing from the model is trusted.
  */
 import { z } from 'zod';
+import { CATEGORIES, PRIORITIES, type Category, type DraftTask, type Priority } from './types';
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 
@@ -69,3 +70,73 @@ export function mergeRequirements(parts: Requirements[]): Requirements {
   return out;
 }
 
+
+// ---------------------------------------------------------------- the task draft
+
+const CATEGORY_ALIASES: Record<string, string> = {
+  api: 'api_integration', integration: 'api_integration', integrations: 'api_integration', 'api integration': 'api_integration',
+  qa: 'testing', test: 'testing', tests: 'testing', ui: 'design', ux: 'design', 'ui ux': 'design',
+  infrastructure: 'devops', ops: 'devops', deployment: 'devops', docs: 'documentation', management: 'project_management',
+  'project management': 'project_management', front: 'frontend', 'front end': 'frontend', back: 'backend', 'back end': 'backend', data: 'database', db: 'database',
+};
+const category = z.preprocess((v) => {
+  const s = String(v ?? '').toLowerCase().replace(/[-_]+/g, ' ').trim();
+  const key = CATEGORY_ALIASES[s] || s.replace(/ /g, '_');
+  return (CATEGORIES as readonly string[]).includes(key) ? key : 'other';
+}, z.enum(CATEGORIES));
+const priority = z.preprocess((v) => {
+  const s = String(v ?? '').toLowerCase().trim();
+  if (s === 'critical' || s === 'highest') return 'urgent';
+  if (s === 'normal') return 'medium';
+  return (PRIORITIES as readonly string[]).includes(s) ? s : 'medium';
+}, z.enum(PRIORITIES));
+const hours = z.preprocess((v) => {
+  // A number, or the first number in text such as "about 3 hours"
+  const n = typeof v === 'number' ? v : Number.parseFloat((String(v ?? '').match(/\d+(?:\.\d+)?/) || [''])[0]);
+  return Number.isFinite(n) && n > 0 ? Math.round(Math.min(80, Math.max(1, n)) * 2) / 2 : 4;
+}, z.number());
+
+const draftTaskSchema = z.object({
+  key: text(24).optional().default(''),
+  module: text(120).optional().default(''),
+  title: text(80),
+  description: text(600).optional().default(''),
+  category,
+  required_skills: list(6, 40),
+  priority,
+  estimated_hours: hours,
+  depends_on: list(10, 24),
+  acceptance_criteria: list(3, 200),
+  deliverable: text(200).optional().default(''),
+});
+
+/** What the task-drafting call returns. Tasks that cannot be read are dropped, not the whole answer. */
+export const aiTasksSchema = z.object({
+  tasks: z.preprocess((v) => (Array.isArray(v) ? v : []), z.array(z.union([draftTaskSchema, z.any().transform(() => null)])))
+    .transform((a) => a.filter((t): t is z.infer<typeof draftTaskSchema> => !!t && !!t.title)),
+}).refine((d) => d.tasks.length > 0, { message: 'no usable tasks', path: ['tasks'] });
+
+/** Gives every task a unique key (t1, t2, ... where missing or repeated), keeping the AI's references where they match. */
+export function normalizeDraft(tasks: z.infer<typeof draftTaskSchema>[]): DraftTask[] {
+  const used = new Set<string>();
+  return tasks.map((t, i) => {
+    let key = t.key.replace(/[^A-Za-z0-9_-]/g, '').slice(0, 24) || `t${i + 1}`;
+    if (used.has(key)) key = `t${i + 1}${used.has(`t${i + 1}`) ? `-${i}` : ''}`;
+    used.add(key);
+    return {
+      key, module: t.module, title: t.title, description: t.description, category: t.category as Category,
+      required_skills: t.required_skills, priority: t.priority as Priority, estimated_hours: t.estimated_hours,
+      depends_on: t.depends_on.map((d) => d.replace(/[^A-Za-z0-9_-]/g, '')).filter(Boolean),
+      acceptance_criteria: t.acceptance_criteria, deliverable: t.deliverable,
+    };
+  });
+}
+
+/** Shorter requirements for a smaller prompt: fewer items per list and features per module. */
+export function compactRequirements(r: Requirements, level: number): Requirements {
+  const n = Math.max(3, 15 - level * 4);
+  const f = Math.max(2, 10 - level * 3);
+  const out: any = { modules: r.modules.slice(0, Math.max(4, 20 - level * 5)).map((m) => ({ name: m.name, summary: level > 1 ? '' : m.summary, features: m.features.slice(0, f) })) };
+  for (const key of LIST_KEYS) out[key] = (r[key] || []).slice(0, n);
+  return out as Requirements;
+}

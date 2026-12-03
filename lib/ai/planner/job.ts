@@ -12,8 +12,13 @@ import { createAdminSupabaseClient } from '@/lib/supabase-server';
 import { logger } from '@/lib/debug-logger';
 import { PLANNER } from './config';
 import { askJson, PlannerStepError, type CallContext } from './ai';
-import { REQUIREMENTS_SYSTEM, REQUIREMENTS_PROMPT_VERSION, requirementsUser } from './prompts';
-import { requirementsSchema, mergeRequirements, LIST_KEYS, type Requirements } from './schema';
+import { REQUIREMENTS_SYSTEM, REQUIREMENTS_PROMPT_VERSION, requirementsUser, TASKS_SYSTEM, TASKS_PROMPT_VERSION, tasksUser } from './prompts';
+import { requirementsSchema, mergeRequirements, LIST_KEYS, aiTasksSchema, normalizeDraft, compactRequirements, type Requirements } from './schema';
+import { buildPlan, MAX_TASKS } from './draft';
+import { skillVocabulary, weeklyCapacity } from './match';
+import { workingDaysBetween } from './schedule';
+import { basicTeam } from './team';
+import type { DraftTask, TeamMember } from './types';
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 
@@ -74,16 +79,56 @@ async function runPlan(planId: string): Promise<void> {
     if (!found) {
       throw new PlannerStepError('No project requirements were found in this document. Check that it describes the work to be done.', false);
     }
-    // The document text is no longer needed: keep only what was found
+    const sectionCount = sections.length || Number(analysis.sections) || 0;
+    if (sections.length) {
+      // The document text is no longer needed: keep only what was found
+      await save({ stage: 'Requirements found', analysis: { requirements, sections: sectionCount, prompt: REQUIREMENTS_PROMPT_VERSION } });
+    }
+
+    // ---- tasks: drafted by the AI once (saved), then people and dates by code
+    const inputs: any = plan.inputs || {};
+    if (!inputs.start_date || !inputs.deadline) throw new PlannerStepError('The plan has no start date or deadline. Start a new plan.', false);
+    const dates = { start_date: String(inputs.start_date), deadline: String(inputs.deadline) };
+    const team: TeamMember[] = Array.isArray(inputs.team) && inputs.team.length ? inputs.team : await basicTeam(admin, Array.isArray(inputs.team_ids) ? inputs.team_ids : []);
+    let draft: { tasks: DraftTask[]; proposed: number } | undefined = analysis.draft;
+    if (!draft) {
+      await save({ stage: 'Drafting tasks' });
+      const call = tasksCall(requirements, team, dates, String(inputs.notes || ''));
+      const result = await askJson(cc, TASKS_SYSTEM, call.user, aiTasksSchema, call.maxTokens);
+      draft = { tasks: normalizeDraft(result.tasks), proposed: result.tasks.length };
+      await save({ stage: 'Suggesting people and dates', analysis: { requirements, sections: sectionCount, prompt: REQUIREMENTS_PROMPT_VERSION, draft } });
+    }
+    const built = buildPlan(draft.tasks, team, dates, { proposed: draft.proposed, unclear: requirements.unclear });
     await save({
-      status: 'ready', stage: 'Requirements found', error: null,
-      analysis: { requirements, sections: sections.length || Number(analysis.sections) || 0, prompt: REQUIREMENTS_PROMPT_VERSION },
+      status: 'ready', stage: 'Plan ready for review', error: null, tasks: built.tasks, warnings: built.warnings,
+      analysis: { requirements, sections: sectionCount, prompt: `${REQUIREMENTS_PROMPT_VERSION}/${TASKS_PROMPT_VERSION}`, proposed: draft.proposed },
     });
   } catch (e) {
     if (e instanceof Stopped) return;
     const message = e instanceof PlannerStepError ? e.message : 'Something went wrong while generating the plan. Retry in a moment.';
     if (!(e instanceof PlannerStepError)) logger.error('AI planner step failed', { planId }, e instanceof Error ? e : new Error(String(e)));
     await admin.from('ai_project_plans').update({ status: 'failed', stage: 'Stopped', error: message }).eq('id', planId).eq('status', 'generating');
+  }
+}
+
+/**
+ * The task-drafting request, sized for Groq's per-minute token limit (AI_PLANNER_TPM_BUDGET): the prompt plus the
+ * longest answer allowed must fit. Long requirements are shortened step by step; the task count follows the room left.
+ */
+export function tasksCall(requirements: Requirements, team: TeamMember[], dates: { start_date: string; deadline: string }, notes: string) {
+  const workingDays = workingDaysBetween(dates.start_date, dates.deadline);
+  const teamHours = Math.round(team.reduce((s, m) => s + weeklyCapacity(m) / 5, 0) * workingDays);
+  const skills = skillVocabulary(team);
+  for (let level = 0; ; level++) {
+    const req = level ? compactRequirements(requirements, level) : requirements;
+    const base = { requirements: req, workingDays, teamSize: team.length, teamHours, skills, notes, maxTasks: MAX_TASKS };
+    const inputTokens = Math.ceil((TASKS_SYSTEM.length + tasksUser(base).length) / 3.5);
+    const maxTokens = Math.min(PLANNER.tasksTokens(), PLANNER.tpmBudget() - inputTokens);
+    if (maxTokens >= 2000 || level >= 3) {
+      if (maxTokens < 1200) throw new PlannerStepError("The requirements are too long for the AI's per-minute limit. Upload a shorter document.", false);
+      const maxTasks = Math.max(5, Math.min(MAX_TASKS, Math.floor(maxTokens / 130)));
+      return { user: tasksUser({ ...base, maxTasks }), maxTokens, maxTasks };
+    }
   }
 }
 

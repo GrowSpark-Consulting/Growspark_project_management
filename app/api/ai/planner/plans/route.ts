@@ -3,6 +3,7 @@ import { api, ok, HttpError, requireProject } from '@/lib/api/context';
 import { readUpload } from '@/lib/files';
 import { assignablePeople } from '@/lib/task-assignees';
 import { readPdf } from '@/lib/ai/planner/extract';
+import { teamSnapshot } from '@/lib/ai/planner/team';
 import { requirePlanner, checkLimits, readPlanInput, publicPlan } from '@/lib/ai/planner/plans';
 import { startPlanJob, resumeIfStale } from '@/lib/ai/planner/job';
 
@@ -20,19 +21,22 @@ export const POST = api(async (request: NextRequest, ctx) => {
   if (access.project.archived_at) throw new HttpError(409, 'This project is archived. Restore it before planning.');
 
   // The team: only people this manager may assign in this project (same rule as the task dialog)
-  const allowed = new Set((await assignablePeople(ctx, input.project_id)).map((p) => p.id));
+  const people = await assignablePeople(ctx, input.project_id);
+  const allowed = new Set(people.map((p) => p.id));
   const refused = input.team_ids.filter((id) => !allowed.has(id));
   if (refused.length) {
     throw new HttpError(400, `${refused.length === 1 ? 'One selected person is' : `${refused.length} selected people are`} not on this project team or not below you in the role hierarchy. Add them to the team first, or choose others.`);
   }
 
   const doc = await readPdf(file);
+  // Skills, roles, open work and weekly hours of the team now (kept on the plan; never sent to the AI)
+  const team = await teamSnapshot(ctx, input.project_id, people.filter((p) => input.team_ids.includes(p.id)));
   const { data: plan, error } = await ctx.admin.from('ai_project_plans').insert({
     project_id: input.project_id,
     created_by: ctx.userId,
     status: 'generating',
     stage: 'Reading the document',
-    inputs: { team_ids: input.team_ids, start_date: input.start_date, deadline: input.deadline, notes: input.notes },
+    inputs: { team_ids: input.team_ids, start_date: input.start_date, deadline: input.deadline, notes: input.notes, team },
     source: { file_name: doc.fileName, pages: doc.pages, chars: doc.chars, sha256: doc.sha256, sections: doc.sections.length },
     // The text is kept only while the plan is generated (and for Retry after a failure), then removed
     analysis: { sections: doc.sections.map((text) => ({ text })) },

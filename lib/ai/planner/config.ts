@@ -26,6 +26,10 @@ export const PLANNER = {
   /** The planner's model (AI_PLANNER_MODEL), else the assistant's. */
   model: () => process.env.AI_PLANNER_MODEL || aiModel(),
   requirementsTokens: () => num('AI_PLANNER_REQUIREMENTS_TOKENS', 900),
+  /** Longest task-draft answer (about 40 tasks). */
+  tasksTokens: () => num('AI_PLANNER_TASKS_TOKENS', 5000),
+  /** Tokens one request may use in total (prompt + answer): under Groq's free-tier 8,000 per minute. Raise on a paid plan. */
+  tpmBudget: () => num('AI_PLANNER_TPM_BUDGET', 7600),
   callTimeoutMs: () => num('AI_PLANNER_TIMEOUT_MS', 60_000),
   /** A plan still "generating" with no progress saved for this long was cut off (restart, deploy) and is resumed. */
   staleMs: () => num('AI_PLANNER_STALE_MS', 3 * 60 * 1000),
