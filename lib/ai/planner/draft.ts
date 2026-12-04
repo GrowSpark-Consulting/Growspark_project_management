@@ -5,7 +5,7 @@
  */
 import type { DraftTask, PlanTask, PlanWarning, TeamMember } from './types';
 import { suggestPeople, weeklyCapacity } from './match';
-import { cleanDependencies, schedule, workOrder } from './schedule';
+import { cleanDependencies, schedule, workOrder, workingDaysBetween } from './schedule';
 
 export const MAX_TASKS = 40;
 
@@ -43,8 +43,22 @@ export function rescheduleTasks(input: PlanTask[], team: TeamMember[], dates: Pl
   const { tasks: clean } = cleanDependencies(input);
   const plan = schedule(clean, team, dates.start_date, dates.deadline);
   const tasks = clean.map((t) => ({ ...t, start_date: plan.dates.get(t.key)?.start_date ?? null, due_date: plan.dates.get(t.key)?.due_date ?? null }));
-  const warnings: PlanWarning[] = [];
+  return { tasks, warnings: assessPlan(tasks, team, dates, unclear) };
+}
 
+const nextDay = (iso: string) => {
+  const d = new Date(`${iso.slice(0, 10)}T00:00:00Z`);
+  d.setUTCDate(d.getUTCDate() + 1);
+  return d.toISOString().slice(0, 10);
+};
+
+/**
+ * Warnings for the plan as it stands, from the tasks' own dates (so they stay true after the manager edits dates by
+ * hand): missing skills, suggestions by workload only, nobody assigned, missing dates, tasks that start before what
+ * they depend on has finished, the deadline, overloaded people and unclear requirements.
+ */
+export function assessPlan(tasks: PlanTask[], team: TeamMember[], dates: PlanDates, unclear: string[] = []): PlanWarning[] {
+  const warnings: PlanWarning[] = [];
   const noSkills = team.filter((m) => !m.skills.length);
   if (noSkills.length) {
     warnings.push({
@@ -60,25 +74,47 @@ export function rescheduleTasks(input: PlanTask[], team: TeamMember[], dates: Pl
   if (unassigned.length) {
     warnings.push({ code: 'unassigned', level: 'warn', task_keys: unassigned.map((t) => t.key), message: `${plural(unassigned.length, 'task has', 'tasks have')} nobody assigned.` });
   }
-  if (plan.overrunDays > 0) {
-    const busiest = [...plan.hours].sort((a, b) => b[1] - a[1])[0];
+  const undated = tasks.filter((t) => !t.start_date || !t.due_date);
+  if (undated.length) {
+    warnings.push({ code: 'undated', level: 'warn', task_keys: undated.map((t) => t.key), message: `${plural(undated.length, 'task has', 'tasks have')} no dates yet. Use Recalculate dates, or set them by hand.` });
+  }
+  const byKey = new Map(tasks.map((t) => [t.key, t]));
+  const early = tasks.filter((t) => t.start_date && t.depends_on.some((d) => { const due = byKey.get(d)?.due_date; return !!due && t.start_date! <= due; }));
+  if (early.length) {
+    warnings.push({ code: 'dependency_dates', level: 'warn', task_keys: early.map((t) => t.key), message: `${plural(early.length, 'task starts', 'tasks start')} before a task ${early.length === 1 ? 'it depends' : 'they depend'} on has finished. Use Recalculate dates, or adjust the dates.` });
+  }
+
+  // Hours per person (shared tasks split evenly) and the plan's end against the deadline
+  const hours = new Map<string, number>();
+  for (const t of tasks) for (const id of t.assignee_ids) hours.set(id, (hours.get(id) || 0) + t.estimated_hours / t.assignee_ids.length);
+  const end = tasks.map((t) => t.due_date).filter((d): d is string => !!d).sort().pop() || null;
+  const workingDays = workingDaysBetween(dates.start_date, dates.deadline);
+  if (end && end > dates.deadline) {
+    const overrun = workingDaysBetween(nextDay(dates.deadline), end);
+    const busiest = [...hours].sort((a, b) => b[1] - a[1])[0];
     warnings.push({
       code: 'deadline_overrun', level: 'warn', user_ids: busiest ? [busiest[0]] : undefined,
-      message: `The plan needs until ${plan.end}, ${plural(plan.overrunDays, 'working day', 'working days')} after the deadline (${dates.deadline}).${busiest ? ` The busiest person is ${nameOf(team, busiest[0])} with ${Math.round(busiest[1])} h.` : ''} Consider adding people, moving the deadline or removing tasks. Dates were not squeezed to fit.`,
+      message: `The plan needs until ${end}, ${plural(overrun, 'working day', 'working days')} after the deadline (${dates.deadline}).${busiest ? ` The busiest person is ${nameOf(team, busiest[0])} with ${Math.round(busiest[1])} h.` : ''} Consider adding people, moving the deadline or removing tasks. Dates were not squeezed to fit.`,
     });
-  } else if (plan.end && plan.workingDays > 0 && plan.slackDays < Math.max(1, Math.round(plan.workingDays * 0.1))) {
-    warnings.push({ code: 'tight_schedule', level: 'info', message: `The plan ends on ${plan.end}, ${plural(plan.slackDays, 'working day', 'working days')} before the deadline: there is little room for delays.` });
+  } else if (end && workingDays > 0) {
+    const slack = end < dates.deadline ? workingDaysBetween(nextDay(end), dates.deadline) : 0;
+    if (slack < Math.max(1, Math.round(workingDays * 0.1))) {
+      warnings.push({ code: 'tight_schedule', level: 'info', message: `The plan ends on ${end}, ${plural(slack, 'working day', 'working days')} before the deadline: there is little room for delays.` });
+    }
+    const overPlanned = team.filter((m) => (hours.get(m.id) || 0) > weeklyCapacity(m) * Math.max(1, workingDays / 5) * 1.0001);
+    if (overPlanned.length) {
+      warnings.push({ code: 'overloaded', level: 'info', user_ids: overPlanned.map((m) => m.id), message: `${list(overPlanned.map((m) => m.name))} ${overPlanned.length === 1 ? 'is' : 'are'} given more hours than they have before the deadline.` });
+    }
   }
   const overloaded = team.filter((m) => m.open_hours > m.available_hours);
   if (overloaded.length) {
     warnings.push({ code: 'overloaded', level: 'info', user_ids: overloaded.map((m) => m.id), message: `${list(overloaded.map((m) => `${m.name} (${Math.round(m.open_hours)} h open)`))} already ${overloaded.length === 1 ? 'has' : 'have'} more open work than a week's hours; dates for their tasks may slip.` });
   }
-  const overPlanned = team.filter((m) => (plan.hours.get(m.id) || 0) > weeklyCapacity(m) * Math.max(1, plan.workingDays / 5) * 1.0001);
-  if (overPlanned.length && plan.overrunDays === 0) {
-    warnings.push({ code: 'overloaded', level: 'info', user_ids: overPlanned.map((m) => m.id), message: `${list(overPlanned.map((m) => m.name))} ${overPlanned.length === 1 ? 'is' : 'are'} given more hours than they have before the deadline.` });
-  }
   if (unclear.length) {
     warnings.push({ code: 'unclear_requirements', level: 'info', message: `The document leaves ${plural(unclear.length, 'point', 'points')} unclear. Check them before approving.` });
   }
-  return { tasks, warnings };
+  return warnings;
 }
+
+/** Warnings about the AI's draft itself (kept when the manager edits the plan). */
+export const DRAFT_WARNING_CODES = ['cycles_removed', 'unknown_dependencies', 'tasks_capped'] as const;

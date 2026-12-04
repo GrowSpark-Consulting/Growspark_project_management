@@ -52,7 +52,7 @@ async function recordUsage(cc: CallContext, model: string, result: ChatResult | 
 }
 
 /** One request, waiting for capacity when Groq says the per-minute limit is reached. */
-async function send(cc: CallContext, messages: any[], maxTokens: number): Promise<ChatResult> {
+async function send(cc: CallContext, messages: any[], maxTokens: number, capacityRetries: number): Promise<ChatResult> {
   const model = PLANNER.model();
   for (let attempt = 0; ; attempt++) {
     const started = Date.now();
@@ -62,7 +62,7 @@ async function send(cc: CallContext, messages: any[], maxTokens: number): Promis
       return result;
     } catch (e) {
       await recordUsage(cc, model, null, Date.now() - started, e instanceof ProviderError && e.status ? `error ${e.status}` : 'error');
-      if (e instanceof ProviderError && e.status === 429 && attempt < PLANNER.capacityRetries) {
+      if (e instanceof ProviderError && e.status === 429 && attempt < capacityRetries) {
         const wait = Math.min(Math.max(e.retryAfter ?? 20, 1), 60);
         await cc.onWait?.(`Waiting for AI capacity (about ${Math.round(wait)} s)`);
         await sleep(wait * 1000);
@@ -78,13 +78,16 @@ async function send(cc: CallContext, messages: any[], maxTokens: number): Promis
   }
 }
 
-/** Asks for one JSON object and returns it checked against `schema` (one repair attempt if needed). */
-export async function askJson<T>(cc: CallContext, system: string, user: string, schema: ZodType<T>, maxTokens: number): Promise<T> {
+/**
+ * Asks for one JSON object and returns it checked against `schema` (one repair attempt if needed). opts.capacityRetries:
+ * how often to wait when the AI is busy (background work waits; a request the manager is waiting for does not).
+ */
+export async function askJson<T>(cc: CallContext, system: string, user: string, schema: ZodType<T>, maxTokens: number, opts: { capacityRetries?: number } = {}): Promise<T> {
   const messages: any[] = [{ role: 'system', content: system }, { role: 'user', content: user }];
   let problem = '';
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
-      const result = await send(cc, messages, maxTokens);
+      const result = await send(cc, messages, maxTokens, opts.capacityRetries ?? PLANNER.capacityRetries);
       const content = String(result.message?.content || '');
       const parsed = schema.safeParse(parseJsonObject(content));
       if (parsed.success) return parsed.data;

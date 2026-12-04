@@ -78,10 +78,11 @@ export interface Suggestion { user_id: string | null; match: MatchKind; reason: 
 
 /**
  * Suggests one person per task, in the given order. `planned` collects the hours handed out (also returned), so a
- * caller can see each person's share. Returns suggestions keyed by task key.
+ * caller can see each person's share; `alreadyPlanned` starts from hours already given (regenerating one task).
+ * Returns suggestions keyed by task key.
  */
-export function suggestPeople(tasks: DraftTask[], team: TeamMember[]): { byTask: Map<string, Suggestion>; planned: Map<string, number> } {
-  const planned = new Map<string, number>(team.map((m) => [m.id, 0]));
+export function suggestPeople(tasks: DraftTask[], team: TeamMember[], alreadyPlanned?: Map<string, number>): { byTask: Map<string, Suggestion>; planned: Map<string, number> } {
+  const planned = new Map<string, number>(team.map((m) => [m.id, alreadyPlanned?.get(m.id) || 0]));
   const byTask = new Map<string, Suggestion>();
   const skillsOf = new Map(team.map((m) => [m.id, m.skills.map((s) => ({ raw: s.trim(), n: normalizeSkill(s) }))]));
   for (const task of tasks) {

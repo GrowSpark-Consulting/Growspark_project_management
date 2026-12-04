@@ -33,6 +33,8 @@ export const PLANNER = {
   callTimeoutMs: () => num('AI_PLANNER_TIMEOUT_MS', 60_000),
   /** A plan still "generating" with no progress saved for this long was cut off (restart, deploy) and is resumed. */
   staleMs: () => num('AI_PLANNER_STALE_MS', 3 * 60 * 1000),
+  /** Regenerating single tasks: at most this many per plan (AI_PLANNER_REGENERATE_LIMIT). */
+  regenerateLimit: () => num('AI_PLANNER_REGENERATE_LIMIT', 20),
   /** Waiting for AI capacity (429): at most this many waits per call, each at most 60 s. */
   capacityRetries: 3,
 };

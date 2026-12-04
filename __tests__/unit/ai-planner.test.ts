@@ -1,9 +1,10 @@
 import { describe, it, expect } from 'vitest';
 import { normalizeSkill, suggestPeople, roleFit, skillVocabulary } from '@/lib/ai/planner/match';
 import { cleanDependencies, workOrder, schedule, addWorkingDays, workingDaysBetween, firstWorkingDay } from '@/lib/ai/planner/schedule';
-import { buildPlan, rescheduleTasks } from '@/lib/ai/planner/draft';
+import { buildPlan, rescheduleTasks, assessPlan } from '@/lib/ai/planner/draft';
+import { applyEdits, editTaskSchema, PlanEditError } from '@/lib/ai/planner/edit';
 import { aiTasksSchema, normalizeDraft, mergeRequirements, requirementsSchema } from '@/lib/ai/planner/schema';
-import type { DraftTask, TeamMember } from '@/lib/ai/planner/types';
+import type { DraftTask, PlanTask, TeamMember } from '@/lib/ai/planner/types';
 
 const member = (id: string, over: Partial<TeamMember> = {}): TeamMember => ({
   id, name: id.toUpperCase(), skills: [], roles: [], departments: [], open_hours: 0, open_tasks: 0, overdue: 0,
@@ -158,5 +159,58 @@ describe('checking the AI answers', () => {
     expect(m.modules).toHaveLength(1);
     expect(m.modules[0].features).toEqual(['Pay by card', 'Refunds']);
     expect(m.backend).toEqual(['Order API', 'Stock sync']);
+  });
+});
+
+describe('the manager\'s edits', () => {
+  const base = (key: string, over: Partial<PlanTask> = {}): PlanTask => ({
+    ...task(key), assignee_ids: [], suggested: { user_id: 'ana', match: 'skills', reason: 'Skills: React' }, start_date: null, due_date: null, created_task_id: null, ...over,
+  });
+  const edit = (t: PlanTask, over: Record<string, unknown> = {}) => editTaskSchema.parse({ ...t, ...over });
+  const allowed = new Set(['11111111-1111-4111-8111-111111111111', '22222222-2222-4222-8222-222222222222']);
+  const [A, B] = [...allowed];
+
+  it('keeps the server\'s suggestion and created id, never the browser\'s', () => {
+    const current = [base('t1', { created_task_id: null })];
+    const out = applyEdits(current, [edit(current[0], { title: 'Renamed', created_task_id: 'x', suggested: { user_id: 'hacker' } })], allowed, '2026-12-07');
+    expect(out[0]).toMatchObject({ title: 'Renamed', created_task_id: null, suggested: { user_id: 'ana' } });
+  });
+  it('marks a new task as added by hand', () => {
+    const out = applyEdits([], [edit(base('n1'))], allowed, '2026-12-07');
+    expect(out[0].suggested).toMatchObject({ user_id: null, match: 'none', reason: 'Added by hand' });
+  });
+  it('refuses people outside the plan\'s team', () => {
+    expect(() => applyEdits([], [edit(base('t1'), { assignee_ids: ['33333333-3333-4333-8333-333333333333'] })], allowed, '2026-12-07')).toThrow(PlanEditError);
+    expect(applyEdits([], [edit(base('t1'), { assignee_ids: [A, B, A] })], allowed, '2026-12-07')[0].assignee_ids).toEqual([A, B]);
+  });
+  it('refuses loops and duplicate keys, and drops references to deleted tasks', () => {
+    expect(() => applyEdits([], [edit(base('t1'), { depends_on: ['t2'] }), edit(base('t2'), { depends_on: ['t1'] })], allowed, '2026-12-07')).toThrow(/circle/);
+    expect(() => applyEdits([], [edit(base('t1')), edit(base('t1'))], allowed, '2026-12-07')).toThrow(/same key/);
+    expect(applyEdits([], [edit(base('t1'), { depends_on: ['gone'] })], allowed, '2026-12-07')[0].depends_on).toEqual([]);
+  });
+  it('refuses dates before the plan starts, and bad values', () => {
+    expect(() => applyEdits([], [edit(base('t1'), { start_date: '2026-12-01', due_date: '2026-12-02' })], allowed, '2026-12-07')).toThrow(/before the plan/);
+    expect(() => editTaskSchema.parse({ ...base('t1'), due_date: '2026-12-01', start_date: '2026-12-09' })).toThrow();
+    expect(() => editTaskSchema.parse({ ...base('t1'), estimated_hours: 200 })).toThrow();
+    expect(() => editTaskSchema.parse({ ...base('t1'), title: 'x'.repeat(81) })).toThrow();
+    expect(() => editTaskSchema.parse({ ...base('t1'), title: '  ' })).toThrow();
+  });
+  it('warns about missing dates and tasks starting before what they depend on', () => {
+    const team = [member('ana', { skills: ['React'] })];
+    const tasks: PlanTask[] = [
+      base('t1', { assignee_ids: ['ana'], start_date: '2026-12-07', due_date: '2026-12-09' }),
+      base('t2', { assignee_ids: ['ana'], depends_on: ['t1'], start_date: '2026-12-08', due_date: '2026-12-10' }),
+      base('t3', { assignee_ids: ['ana'] }),
+    ];
+    const codes = assessPlan(tasks, team, { start_date: '2026-12-07', deadline: '2026-12-31' }).map((w) => w.code);
+    expect(codes).toEqual(expect.arrayContaining(['dependency_dates', 'undated']));
+    const fixed = rescheduleTasks(tasks, team, { start_date: '2026-12-07', deadline: '2026-12-31' });
+    expect(fixed.warnings.map((w) => w.code)).not.toContain('dependency_dates');
+    expect(fixed.warnings.map((w) => w.code)).not.toContain('undated');
+  });
+  it('reports an overrun from dates set by hand', () => {
+    const team = [member('ana')];
+    const w = assessPlan([base('t1', { assignee_ids: ['ana'], start_date: '2026-12-07', due_date: '2027-01-15' })], team, { start_date: '2026-12-07', deadline: '2026-12-31' });
+    expect(w.find((x) => x.code === 'deadline_overrun')?.message).toMatch(/2027-01-15, 11 working days after the deadline/);
   });
 });

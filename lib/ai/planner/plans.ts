@@ -5,7 +5,10 @@
 import { z } from 'zod';
 import { HttpError, requireManager, today, type ApiCtx } from '@/lib/api/context';
 import { aiConfigured } from '../groq';
+import { assignablePeople } from '@/lib/task-assignees';
 import { PLANNER } from './config';
+import { basicTeam } from './team';
+import type { TeamMember } from './types';
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 
@@ -89,5 +92,50 @@ export function publicPlan(plan: any, project?: { id: string; name: string } | n
     updated_at: plan.updated_at,
   };
   if (!full) return base;
-  return { ...base, requirements: analysis.requirements || null, tasks: plan.tasks || [], warnings: plan.warnings || [], approved_at: plan.approved_at };
+  return { ...base, requirements: analysis.requirements || null, tasks: plan.tasks || [], warnings: plan.warnings || [], team: plan.inputs?.team || [], approved_at: plan.approved_at };
+}
+
+// ---------------------------------------------------------------- editing a ready plan
+
+export const STALE_PLAN = 'This plan was changed in another window. The latest version is shown; make your change again.';
+
+/** The plan's team (kept when it started; rebuilt from ids for older plans). */
+export async function planTeam(admin: any, plan: any): Promise<TeamMember[]> {
+  const inputs = plan.inputs || {};
+  if (Array.isArray(inputs.team) && inputs.team.length) return inputs.team as TeamMember[];
+  return basicTeam(admin, Array.isArray(inputs.team_ids) ? inputs.team_ids : []);
+}
+
+export function planDates(plan: any): { start_date: string; deadline: string } {
+  return { start_date: String(plan.inputs?.start_date || ''), deadline: String(plan.inputs?.deadline || '') };
+}
+
+/** Who may be assigned in this plan now: the plan's team, and still assignable by this manager in the project. */
+export async function allowedAssignees(ctx: ApiCtx, plan: any): Promise<Set<string>> {
+  const team = new Set<string>(Array.isArray(plan.inputs?.team_ids) ? plan.inputs.team_ids : []);
+  const now = await assignablePeople(ctx, plan.project_id);
+  return new Set(now.map((p) => p.id).filter((id) => team.has(id)));
+}
+
+/** The full view of a plan for its page, with the team filled in for plans saved before team details were kept. */
+export async function fullPlan(ctx: ApiCtx, plan: any, project?: { id: string; name: string } | null) {
+  const view: any = publicPlan(plan, project, true);
+  if (!view.team.length && Array.isArray(plan.inputs?.team_ids) && plan.inputs.team_ids.length) view.team = await planTeam(ctx.admin, plan);
+  return view;
+}
+
+/** Saves fields only if nobody changed the plan since it was read (same updated_at, still ready); else 409. */
+export async function saveIfUnchanged(admin: any, plan: any, fields: Record<string, unknown>): Promise<any> {
+  const { data, error } = await admin.from('ai_project_plans').update(fields)
+    .eq('id', plan.id).eq('status', 'ready').eq('updated_at', plan.updated_at).select('*');
+  if (error) throw error;
+  if (!data?.length) throw new HttpError(409, STALE_PLAN);
+  return data[0];
+}
+
+/** Refuses edits unless the plan is ready for review and the page saw its latest version. */
+export function assertEditable(plan: any, seenUpdatedAt: string) {
+  if (plan.status === 'creating' || plan.status === 'created') throw new HttpError(409, 'This plan has been approved and can no longer be edited');
+  if (plan.status !== 'ready') throw new HttpError(409, 'Only a plan that is ready for review can be edited');
+  if (seenUpdatedAt !== plan.updated_at) throw new HttpError(409, STALE_PLAN);
 }

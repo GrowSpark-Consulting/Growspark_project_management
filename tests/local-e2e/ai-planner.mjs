@@ -13,11 +13,18 @@
 // dependencies), a person suggested per task from skills, role and workload with the reason, a clear warning when
 // skills are missing, dates in dependency order on working days, deadline overrun reported (dates not squeezed),
 // the team's skill words (no names) in the prompt, and resuming at the task step without asking the AI again.
+// Phase 4 (review page): editing a ready plan through the API (people, hours, dates, dependencies, adding and deleting
+// tasks; the server's own fields cannot be overwritten; people outside the team, loops, bad dates, too many tasks and
+// out-of-date pages refused), recalculating dates, warnings for missing dates and early starts, regenerating one task
+// (note sent, no names; place, people and dates kept; busy AI explained), the planner's project and team lists, and the
+// whole flow in a real browser: manager-only page, "Plan with AI" on the project, the form with skills and the
+// missing-skills note, generating, editing, recalculating, regenerating, deleting, and the page at phone width.
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import pg from 'pg';
-import { loadEnv, adminClient, signIn, call, payload, Report, isoDate } from './lib.mjs';
+import { createRequire } from 'node:module';
+import { loadEnv, adminClient, signIn, call, payload, Report, isoDate, chromePath, ROOT } from './lib.mjs';
 import { seed, IDS, PERSONAS } from './seed.mjs';
 import { makePdf, specPdf } from './pdf-fixture.mjs';
 
@@ -42,6 +49,7 @@ const SCHEMA = readEnvVar('DB_SCHEMA') || 'public';
 // mode: ok | repair-once | garbage | busy (two 429s, then ok) | slow (answers after 4 s) | empty
 let mode = 'ok';
 let tmode = 'ok'; // the task-drafting call: ok | garbage
+let rmode = 'ok'; // regenerating one task: ok | busy
 let busyLeft = 0;
 const FAKE_TASKS = [
   { key: 't1', module: 'Area 1', title: 'Build the item form', description: 'Create the form to add and edit items.', category: 'frontend', required_skills: ['React'], priority: 'urgent', estimated_hours: 12, depends_on: [], acceptance_criteria: ['An item can be saved'], deliverable: 'Item form' },
@@ -65,6 +73,10 @@ const fake = http.createServer((req, res) => {
       res.writeHead(status, { 'content-type': 'application/json', ...headers });
       res.end(JSON.stringify(status === 200 ? { choices: [{ message: { role: 'assistant', content } }], usage: { prompt_tokens: 1200, completion_tokens: 300 } } : { error: { message: 'rate limited' } }));
     };
+    if (/rewrite one task of a software project plan/.test(system)) {
+      if (rmode === 'busy') return reply(null, 429, { 'retry-after': '1' });
+      return reply(JSON.stringify({ task: { title: 'Build the item form with validation', description: 'Create the item form and check every field before saving.', category: 'frontend', required_skills: ['React', 'TypeScript'], priority: 'high', estimated_hours: 10, acceptance_criteria: ['Invalid fields show a message', 'An item can be saved'], deliverable: 'Item form with validation' } }));
+    }
     if (/turn a software project's requirements into/.test(system)) {
       if (tmode === 'garbage') return reply('No tasks today.');
       return reply(JSON.stringify({ tasks: FAKE_TASKS }));
@@ -302,6 +314,8 @@ async function phase2(ids) {
   report.status('P2-retry-not-failed', await api('pm', 'POST', `/api/ai/planner/plans/${first.plan.id}/retry`), 409, 'only a failed plan can be retried');
 
   await phase3(ids, done, spec);
+  await phase4(ids, first.plan.id, spec);
+  await phase4Browser(ids);
 
   report.start('Long documents, repair, failure, capacity');
   since = Date.now(); mode = 'ok';
@@ -449,6 +463,228 @@ async function phase3(ids, plan, spec) {
       `resumed at the people-and-dates step without an AI call (${seen.length - before} calls): ${r?.status}`);
   });
 }
+
+// ==================================================================== Phase 4: editing (API)
+const EDIT_FIELDS = ['key', 'module', 'title', 'description', 'category', 'required_skills', 'priority', 'estimated_hours', 'depends_on', 'acceptance_criteria', 'deliverable', 'assignee_ids', 'start_date', 'due_date'];
+const pick = (t) => Object.fromEntries(EDIT_FIELDS.map((k) => [k, t[k]]));
+const until = async (fn, ms = 20000) => { const end = Date.now() + ms; while (Date.now() < end) { const v = await fn(); if (v) return v; await new Promise((r) => setTimeout(r, 400)); } return null; };
+
+async function phase4(ids, planId, spec) {
+  report.start('Editing a plan (API)');
+  const url = `/api/ai/planner/plans/${planId}`;
+  const get = async (who = 'pm') => payload(await api(who, 'GET', url));
+  const patch = (who, body) => api(who, 'PATCH', url, body);
+  let plan = await get();
+  if (!plan?.tasks?.length) { report.record('P4-setup', false, 'no ready plan to edit'); return; }
+  const by = (p, key) => (p?.tasks || []).find((t) => t.key === key) || {};
+  report.record('P4-team-in-view', (plan.team || []).length === 2 && plan.team.some((m) => m.id === ids.emp2 && m.skills.length === 0), 'the plan view has its team, with skills (or none)');
+
+  const body1 = plan.tasks.map(pick);
+  const t1 = body1.find((t) => t.key === 't1'); t1.title = `Item form ${RUN}`; t1.created_task_id = '00000000-0000-4000-8000-000000000001'; t1.suggested = { user_id: ids.emp2, match: 'skills', reason: 'forged' };
+  body1.find((t) => t.key === 't4').assignee_ids = [ids.emp2];
+  body1.find((t) => t.key === 't2').estimated_hours = 10;
+  const r1 = await patch('pm', { tasks: body1, updated_at: plan.updated_at });
+  const p1 = payload(r1);
+  report.record('P4-edit', r1.status === 200 && by(p1, 't1').title === `Item form ${RUN}` && JSON.stringify(by(p1, 't4').assignee_ids) === JSON.stringify([ids.emp2]) && by(p1, 't2').estimated_hours === 10,
+    `status ${r1.status}: title, person and hours saved`);
+  report.record('P4-server-fields', by(p1, 't1').created_task_id === null && by(p1, 't1').suggested?.user_id === by(plan, 't1').suggested?.user_id && by(p1, 't1').suggested?.reason !== 'forged',
+    'the created-task id and the suggestion cannot be set from the browser');
+  report.record('P4-persisted', by(await get(), 't1').title === `Item form ${RUN}`, 'the edit is stored');
+  report.status('P4-stale', await patch('pm', { tasks: body1, updated_at: plan.updated_at }), 409, 'a save from an out-of-date page is refused');
+  plan = p1 || plan;
+  report.status('P4-other-manager', await patch('pm2', { tasks: plan.tasks.map(pick), updated_at: plan.updated_at }), 404, "another manager cannot edit it");
+  report.status('P4-employee', await patch('emp1', { tasks: plan.tasks.map(pick), updated_at: plan.updated_at }), 403, 'an employee cannot');
+
+  const bad = (fn) => { const b = plan.tasks.map(pick); fn(b); return patch('pm', { tasks: b, updated_at: plan.updated_at }); };
+  const k = (b, key) => b.find((t) => t.key === key);
+  report.status('P4-outsider', await bad((b) => { k(b, 't1').assignee_ids = [ids.outsider]; }), 400, 'someone outside the plan team is refused');
+  report.status('P4-above', await bad((b) => { k(b, 't1').assignee_ids = [ids.superadmin]; }), 400, 'someone above the manager is refused');
+  const loop = await bad((b) => { k(b, 't2').depends_on = ['t3']; });
+  report.record('P4-loop', loop.status === 400 && /circle/.test(loop.body?.error || ''), `${loop.status}: ${loop.body?.error}`);
+  report.status('P4-before-start', await bad((b) => { k(b, 't1').start_date = '2020-01-01'; k(b, 't1').due_date = '2020-01-02'; }), 400, 'dates before the plan starts are refused');
+  report.status('P4-due-before-start', await bad((b) => { k(b, 't1').start_date = '2027-01-10'; k(b, 't1').due_date = '2027-01-05'; }), 400, 'a due date before the start is refused');
+  report.status('P4-no-title', await bad((b) => { k(b, 't1').title = '   '; }), 400, 'a task needs a title');
+  report.status('P4-hours', await bad((b) => { k(b, 't1').estimated_hours = 300; }), 400, 'more than 80 hours is refused');
+  report.status('P4-too-many', await bad((b) => { for (let i = 0; i < 41; i++) b.push({ ...k(b, 't1'), key: `x${i}`, depends_on: [] }); }), 400, 'more than 40 tasks is refused');
+  report.record('P4-unchanged', (await get())?.updated_at === plan.updated_at, 'refused edits change nothing');
+
+  const b5 = plan.tasks.map(pick).filter((t) => t.key !== 't6');
+  b5.push({ key: 'n1', module: 'Added by you', title: `Manual task ${RUN}`, description: '', category: 'other', required_skills: [], priority: 'medium', estimated_hours: 3, depends_on: ['t1'], acceptance_criteria: [], deliverable: '', assignee_ids: [], start_date: null, due_date: null });
+  const r5 = await patch('pm', { tasks: b5, updated_at: plan.updated_at });
+  const p5 = payload(r5);
+  const codes = (p) => (p?.warnings || []).map((w) => w.code);
+  report.record('P4-delete-add', r5.status === 200 && !by(p5, 't6').key && !(by(p5, 't5').depends_on || []).includes('t6') && by(p5, 'n1').suggested?.reason === 'Added by hand'
+    && codes(p5).includes('undated') && codes(p5).includes('unassigned'), `deleted t6 (dependency on it dropped), added n1; warnings ${codes(p5).join(', ')}`);
+  plan = p5 || plan;
+
+  const b6 = plan.tasks.map(pick); k(b6, 'n1').assignee_ids = [ids.emp1];
+  const r6 = await patch('pm', { tasks: b6, updated_at: plan.updated_at, recalculate: true });
+  const p6 = payload(r6);
+  const ordered = (p6?.tasks || []).every((t) => (t.depends_on || []).every((d) => t.start_date > by(p6, d).due_date));
+  report.record('P4-recalculate', r6.status === 200 && !!by(p6, 'n1').start_date && !codes(p6).includes('undated') && !codes(p6).includes('dependency_dates') && ordered,
+    `dates set again (n1 ${by(p6, 'n1').start_date} - ${by(p6, 'n1').due_date}), dependencies respected`);
+  plan = p6 || plan;
+
+  const b7 = plan.tasks.map(pick); k(b7, 't3').start_date = by(plan, 't2').start_date;
+  if (k(b7, 't3').due_date < k(b7, 't3').start_date) k(b7, 't3').due_date = k(b7, 't3').start_date;
+  const p7 = payload(await patch('pm', { tasks: b7, updated_at: plan.updated_at }));
+  const early = (p7?.warnings || []).find((w) => w.code === 'dependency_dates');
+  report.record('P4-early-start', !!early && (early.task_keys || []).includes('t3'), early?.message || 'no warning about starting early');
+  plan = p7 || plan;
+
+  report.start('Regenerating one task');
+  const before = by(plan, 't1');
+  const usage0 = (await admin.from('ai_usage').select('id', { count: 'exact', head: true }).eq('user_id', ids.pm).eq('kind', 'planner')).count || 0;
+  let since = Date.now(); rmode = 'ok';
+  const rg = await api('pm', 'POST', `${url}/tasks/t1/regenerate`, { note: 'Add validation to the form', updated_at: plan.updated_at });
+  const pr = payload(rg);
+  const after = by(pr, 't1');
+  report.record('P4-regenerate', rg.status === 200 && after.title === 'Build the item form with validation' && after.estimated_hours === 10 && after.acceptance_criteria?.length === 2
+    && JSON.stringify(after.assignee_ids) === JSON.stringify(before.assignee_ids) && after.start_date === before.start_date && JSON.stringify(after.depends_on) === JSON.stringify(before.depends_on) && pr.tasks.length === plan.tasks.length,
+    `status ${rg.status}: "${after.title}"; people, dates and dependencies kept`);
+  await step('P4-regenerate-prompt', async () => {
+    const req = seen.filter((x) => x.at >= since && /rewrite one task/.test(x.system)).pop();
+    const leaks = Object.values(PERSONAS).flatMap((p) => [p.name, p.email]).filter((v) => (req?.all || '').includes(v));
+    report.record('P4-regenerate-prompt', !!req && req.user.includes('Add validation to the form') && !leaks.length && !(req.all || '').includes(ids.emp1), 'the note is sent; no names, emails or ids');
+    const usage1 = (await admin.from('ai_usage').select('id', { count: 'exact', head: true }).eq('user_id', ids.pm).eq('kind', 'planner')).count || 0;
+    report.record('P4-regenerate-usage', usage1 - usage0 === 1, `${usage1 - usage0} call counted`);
+  });
+  plan = pr || plan;
+  report.status('P4-regenerate-stale', await api('pm', 'POST', `${url}/tasks/t1/regenerate`, { updated_at: before ? '2020-01-01T00:00:00+00:00' : '' }), 409, 'an out-of-date page cannot regenerate');
+  report.status('P4-regenerate-other', await api('pm2', 'POST', `${url}/tasks/t1/regenerate`, { updated_at: plan.updated_at }), 404, "another manager cannot");
+  report.status('P4-regenerate-unknown', await api('pm', 'POST', `${url}/tasks/zz/regenerate`, { updated_at: plan.updated_at }), 404, 'an unknown task is refused');
+  rmode = 'busy';
+  const busy = await api('pm', 'POST', `${url}/tasks/t2/regenerate`, { updated_at: plan.updated_at });
+  report.record('P4-regenerate-busy', busy.status === 503 && /busy/i.test(busy.body?.error || ''), `${busy.status}: ${busy.body?.error}`);
+  rmode = 'ok';
+
+  report.start('Planner lists, and plans that are not ready');
+  await step('P4-not-ready', async () => {
+    const { data: failed } = await admin.from('ai_project_plans').insert({ project_id: IDS.website, created_by: ids.pm, status: 'failed', error: 'test', source: { file_name: `failed-${RUN}.pdf` }, tasks: [] }).select('id, updated_at').single();
+    created.plans.push(failed.id);
+    report.status('P4-not-ready', await api('pm', 'PATCH', `/api/ai/planner/plans/${failed.id}`, { tasks: plan.tasks.map(pick), updated_at: failed.updated_at }), 409, 'only a plan ready for review can be edited');
+  });
+  await step('P4-team-list', async () => {
+    const r = payload(await api('pm', 'GET', `/api/ai/planner/team?project_id=${IDS.website}`));
+    const emp1 = (r?.team || []).find((m) => m.id === ids.emp1); const emp2 = (r?.team || []).find((m) => m.id === ids.emp2);
+    report.record('P4-team-list', r?.me === ids.pm && emp1?.skills?.includes('React') && emp2 && emp2.skills.length === 0 && typeof emp1.open_hours === 'number' && !(r.team || []).some((m) => m.id === ids.superadmin),
+      `${(r?.team || []).length} people the manager may assign, with skills (or none) and workload`);
+  });
+  report.status('P4-team-employee', await api('emp1', 'GET', `/api/ai/planner/team?project_id=${IDS.website}`), 403, 'an employee cannot list the team for planning');
+  await step('P4-projects-list', async () => {
+    const r = payload(await api('pm', 'GET', '/api/ai/planner/projects')) || [];
+    report.record('P4-projects-list', r.some((p) => p.id === IDS.website), `${r.length} project(s) the manager may plan`);
+  });
+  report.status('P4-projects-employee', await api('emp1', 'GET', '/api/ai/planner/projects'), 403);
+}
+
+// ==================================================================== Phase 4: the page in a browser
+async function phase4Browser(ids) {
+  report.start('The planner page in a browser');
+  const { chromium } = createRequire(`${ROOT}/package.json`)('playwright');
+  const browser = await chromium.launch({ executablePath: chromePath(), headless: true });
+  const pageAs = async (who, viewport = { width: 1366, height: 900 }) => {
+    const ctx = await browser.newContext({ viewport });
+    await ctx.addCookies(S[who].cookie.split('; ').map((kv) => { const i = kv.indexOf('='); return { name: kv.slice(0, i), value: kv.slice(i + 1), url: env.appUrl }; }));
+    return ctx.newPage();
+  };
+  const open = async (page, p) => { await page.goto(env.appUrl + p, { waitUntil: 'load', timeout: 120000 }); await page.waitForLoadState('networkidle', { timeout: 20000 }).catch(() => {}); };
+  const seenText = (page, text, timeout = 20000) => page.getByText(text, { exact: false }).first().waitFor({ timeout }).then(() => true).catch(() => false);
+  const planApi = async (id) => payload(await api('pm', 'GET', `/api/ai/planner/plans/${id}`));
+  try {
+    await step('B-employee', async () => {
+      const page = await pageAs('emp1');
+      await open(page, '/manager/ai-planner');
+      report.record('B-employee', await seenText(page, 'You need a manager role') && !(await page.getByRole('button', { name: /Generate plan/ }).count()), 'an employee sees the manager-only message, not the planner');
+    });
+    await step('B-project-button', async () => {
+      const page = await pageAs('pm');
+      await open(page, `/projects/${IDS.website}`);
+      await page.getByRole('tab', { name: /Client & Settings/ }).click().catch(() => {});
+      const link = page.getByRole('link', { name: /Plan with AI/ });
+      await link.first().waitFor({ timeout: 20000 }).catch(() => {});
+      report.record('B-project-button', ((await link.first().getAttribute('href').catch(() => '')) || '').includes(`/manager/ai-planner?project=${IDS.website}`), '"Plan with AI" on the project opens the planner for it');
+    });
+
+    const page = await pageAs('pm');
+    await open(page, `/manager/ai-planner?project=${IDS.website}`);
+    await step('B-form', async () => {
+      const team = page.getByRole('list', { name: 'Team' });
+      await team.getByText(PERSONAS.emp2.name).waitFor({ timeout: 30000 });
+      const meera = team.locator('li', { hasText: PERSONAS.emp2.name });
+      const arjun = team.locator('li', { hasText: PERSONAS.emp1.name });
+      report.record('B-form-skills', (await meera.getByText('No skills listed').count()) === 1 && (await arjun.getByText('React', { exact: true }).count()) === 1,
+        'the team shows each person\'s skills, and "No skills listed" for Meera');
+      report.record('B-form-warning', await seenText(page, 'Suggestions for people without skills listed use their role and workload only'), 'and explains what that means');
+      const self = page.getByRole('checkbox', { name: PERSONAS.pm.name });
+      report.record('B-form-self', (await self.count()) === 0 || !(await self.isChecked()), 'the manager is not ticked by default');
+    });
+    let planId = null;
+    await step('B-generate', async () => {
+      mode = 'ok'; tmode = 'ok';
+      await page.locator('#planner-file').setInputFiles({ name: `browser-${RUN}.pdf`, mimeType: 'application/pdf', buffer: specPdf(`Browser spec ${RUN}`, 2) });
+      await page.locator('#planner-deadline').fill(isoDate(new Date(Date.now() + 45 * 864e5)));
+      await page.getByRole('button', { name: /Generate plan/ }).click();
+      await page.waitForURL(/\/manager\/ai-planner\/[0-9a-f-]{36}/, { timeout: 30000 });
+      planId = page.url().split('/').pop();
+      created.plans.push(planId);
+      const ready = await seenText(page, 'All changes saved', 60000);
+      report.record('B-generate', ready && (await page.locator('[data-task-key]').count()) === 6, `the plan page shows progress, then ${await page.locator('[data-task-key]').count()} tasks to review`);
+      report.record('B-skills-warning', ((await page.locator('[data-warning="skills_missing"]').innerText().catch(() => '')) || '').includes(PERSONAS.emp2.name), 'the missing-skills warning names Meera');
+    });
+    if (!planId) return;
+    await step('B-edit-title', async () => {
+      const title = page.locator('[aria-label="Title of t1"]');
+      await title.fill(`Browser edit ${RUN}`);
+      await title.press('Tab');
+      const saved = await until(async () => by((await planApi(planId)), 't1').title === `Browser edit ${RUN}`);
+      await page.reload({ waitUntil: 'load' });
+      await seenText(page, 'All changes saved', 30000);
+      report.record('B-edit-title', !!saved && (await page.locator('[aria-label="Title of t1"]').inputValue()) === `Browser edit ${RUN}`, 'a title edited on the page is saved and still there after reloading');
+    });
+    await step('B-assign', async () => {
+      const beforeIds = by(await planApi(planId), 't4').assignee_ids || [];
+      await page.locator('[role="group"][aria-label="People on t4"]').getByRole('button', { name: PERSONAS.emp2.name }).click();
+      const want = beforeIds.includes(ids.emp2) ? beforeIds.filter((x) => x !== ids.emp2) : [...beforeIds, ids.emp2];
+      const saved = await until(async () => JSON.stringify([...(by(await planApi(planId), 't4').assignee_ids || [])].sort()) === JSON.stringify([...want].sort()));
+      report.record('B-assign', !!saved, 'changing who works on a task is saved');
+    });
+    await step('B-recalculate', async () => {
+      await page.getByRole('button', { name: /Recalculate dates/ }).click();
+      report.record('B-recalculate', await seenText(page, 'Dates recalculated'), 'Recalculate dates works from the page');
+    });
+    await step('B-regenerate', async () => {
+      rmode = 'ok';
+      await page.getByRole('button', { name: 'Regenerate t1' }).click();
+      await page.locator('[aria-label="Note for regenerating t1"]').fill('Shorter please');
+      await page.getByRole('button', { name: 'Rewrite this task' }).click();
+      await seenText(page, 'Task rewritten', 30000);
+      report.record('B-regenerate', (await page.locator('[aria-label="Title of t1"]').inputValue()) === 'Build the item form with validation', 'Regenerate rewrites the task on the page');
+    });
+    await step('B-delete', async () => {
+      await page.getByRole('button', { name: 'Delete t6' }).click();
+      await page.locator('[data-task-key="t6"]').getByRole('button', { name: 'Delete', exact: true }).click();
+      const gone = await until(async () => !by(await planApi(planId), 't6').key);
+      report.record('B-delete', !!gone && (await page.locator('[data-task-key="t6"]').count()) === 0, 'deleting a task removes it and is saved');
+    });
+    await step('B-approve-later', async () => {
+      const btn = page.getByRole('button', { name: /Approve & create/ });
+      report.record('B-approve-later', (await btn.count()) === 1 && (await btn.isDisabled()), 'Approve & create is shown but not available yet (Phase 5)');
+    });
+    await step('B-phone', async () => {
+      const phone = await pageAs('pm', { width: 390, height: 844 });
+      await open(phone, `/manager/ai-planner/${planId}`);
+      await seenText(phone, 'All changes saved', 30000);
+      const wide = await phone.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
+      await open(phone, '/manager/ai-planner');
+      const wideList = await phone.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
+      report.record('B-phone', wide <= 1 && wideList <= 1, `no sideways scrolling at phone width (plan ${wide}px, list ${wideList}px)`);
+    });
+  } finally {
+    await browser.close();
+  }
+}
+const by = (p, key) => (p?.tasks || []).find((t) => t.key === key) || {};
 
 async function cleanup() {
   fake.close();

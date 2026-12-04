@@ -1,5 +1,5 @@
 import { api, ok, HttpError, requireProject } from '@/lib/api/context';
-import { requirePlanner, loadPlanFor, publicPlan } from '@/lib/ai/planner/plans';
+import { requirePlanner, loadPlanFor, fullPlan } from '@/lib/ai/planner/plans';
 import { startPlanJob } from '@/lib/ai/planner/job';
 
 // POST /api/ai/planner/plans/[id]/retry: continue a failed plan from the step that failed (steps already done are
@@ -15,5 +15,5 @@ export const POST = api<{ id: string }>(async (_request, ctx, params) => {
   if (error) throw error;
   if (!data?.length) throw new HttpError(409, 'This plan was changed meanwhile. Reload it.');
   startPlanJob(plan.id);
-  return ok(publicPlan(data[0], access.project, true), 202);
+  return ok(await fullPlan(ctx, data[0], access.project), 202);
 });

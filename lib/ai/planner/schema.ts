@@ -96,7 +96,7 @@ const hours = z.preprocess((v) => {
   return Number.isFinite(n) && n > 0 ? Math.round(Math.min(80, Math.max(1, n)) * 2) / 2 : 4;
 }, z.number());
 
-const draftTaskSchema = z.object({
+export const draftTaskSchema = z.object({
   key: text(24).optional().default(''),
   module: text(120).optional().default(''),
   title: text(80),
@@ -115,6 +115,9 @@ export const aiTasksSchema = z.object({
   tasks: z.preprocess((v) => (Array.isArray(v) ? v : []), z.array(z.union([draftTaskSchema, z.any().transform(() => null)])))
     .transform((a) => a.filter((t): t is z.infer<typeof draftTaskSchema> => !!t && !!t.title)),
 }).refine((d) => d.tasks.length > 0, { message: 'no usable tasks', path: ['tasks'] });
+
+/** What regenerating one task returns. */
+export const aiOneTaskSchema = z.object({ task: draftTaskSchema });
 
 /** Gives every task a unique key (t1, t2, ... where missing or repeated), keeping the AI's references where they match. */
 export function normalizeDraft(tasks: z.infer<typeof draftTaskSchema>[]): DraftTask[] {

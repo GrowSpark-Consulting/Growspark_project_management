@@ -1,6 +1,7 @@
 'use client';
 
 import { useEffect, useState } from 'react';
+import Link from 'next/link';
 import { useCursorFeed } from '@/lib/hooks/use-cursor-feed';
 import useSWR from 'swr';
 import { toast } from 'sonner';
@@ -16,7 +17,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@
 import { jsonFetcher, apiSend, apiUpload, errorMessage, formatBytes, formatDay, formatMoney, timeAgo } from '@/lib/client-api';
 import {
   Flag, PackageCheck, FolderOpen, ShieldAlert, Wallet, Settings2, Download, Trash2, Upload, Share2, Archive,
-  ArchiveRestore, MessageSquareHeart, LayoutTemplate, CheckCircle2, Circle, ExternalLink,
+  ArchiveRestore, MessageSquareHeart, LayoutTemplate, CheckCircle2, Circle, ExternalLink, Sparkles,
 } from 'lucide-react';
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
@@ -432,6 +433,11 @@ function SettingsTab({ projectId, access, onSaved }: { projectId: string; access
           onClick={() => { const name = prompt('Template name', `${access.project.name} template`); if (name) action('save_as_template', { name }, 'Template saved'); }}>
           <LayoutTemplate className="h-4 w-4 mr-1" />Save as template
         </Button>
+        {!access.project.archived_at && access.project.status !== 'complete' && (
+          <Button asChild size="sm" variant="outline">
+            <Link href={`/manager/ai-planner?project=${projectId}`}><Sparkles className="h-4 w-4 mr-1" />Plan with AI</Link>
+          </Button>
+        )}
         {access.project.archived_at ? (
           <Button size="sm" variant="outline" disabled={!!busy} onClick={() => action('unarchive', {}, 'Project restored')}><ArchiveRestore className="h-4 w-4 mr-1" />Restore project</Button>
         ) : (

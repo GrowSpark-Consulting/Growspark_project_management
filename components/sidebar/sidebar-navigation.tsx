@@ -38,6 +38,7 @@ import {
   LayoutTemplate,
   FileBarChart,
   Bot,
+  Sparkles,
 } from 'lucide-react';
 import { isManagerProfile, profilePermissions } from '@/lib/portal';
 
@@ -48,6 +49,7 @@ const managerMenuItems = [
   { name: 'Approvals', href: '/manager/approvals', icon: Inbox },
   { name: 'Reports', href: '/manager/reports', icon: FileBarChart },
   { name: 'Templates', href: '/manager/templates', icon: LayoutTemplate },
+  { name: 'AI Planner', href: '/manager/ai-planner', icon: Sparkles },
 ];
 import { SidebarItem, sidebarItemClass } from './sidebar-item';
 import { SidebarSection } from './sidebar-section';

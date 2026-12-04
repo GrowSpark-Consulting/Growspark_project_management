@@ -13,6 +13,7 @@ const TABS = [
   { href: '/manager/approvals', label: 'Approvals' },
   { href: '/manager/reports', label: 'Reports' },
   { href: '/manager/templates', label: 'Templates' },
+  { href: '/manager/ai-planner', label: 'AI Planner' },
 ];
 
 export function ManagerTabs() {

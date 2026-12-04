@@ -53,7 +53,7 @@ export interface PlanTask extends DraftTask {
 }
 
 export interface PlanWarning {
-  code: 'skills_missing' | 'no_skill_match' | 'deadline_overrun' | 'tight_schedule' | 'cycles_removed' | 'unknown_dependencies' | 'tasks_capped' | 'overloaded' | 'unclear_requirements' | 'unassigned';
+  code: 'skills_missing' | 'no_skill_match' | 'deadline_overrun' | 'tight_schedule' | 'cycles_removed' | 'unknown_dependencies' | 'tasks_capped' | 'overloaded' | 'unclear_requirements' | 'unassigned' | 'undated' | 'dependency_dates';
   level: 'warn' | 'info';
   message: string;
   task_keys?: string[];
