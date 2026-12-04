@@ -14,12 +14,13 @@ import { Checkbox } from '@/components/ui/checkbox';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { Skeleton } from '@/components/ui/skeleton';
 import { TaskStatusBadge, PriorityBadge } from '@/components/task/task-status-badge';
+import { AiBreakdownPanel } from '@/components/task/ai-breakdown-panel';
 import { jsonFetcher, apiSend, apiUpload, errorMessage, formatBytes, formatDay, timeAgo } from '@/lib/client-api';
 import { TASK_ACTIONS, statusLabel, type TaskAction } from '@/lib/task-rules';
 import { projectTasks } from '@/lib/client-queries';
 import {
   Play, Pause, Send, Undo2, CheckCircle2, MessageSquareWarning, RotateCcw, Paperclip, Trash2, Download,
-  Reply, Pencil, Link2, X, AtSign, ListTree, History,
+  Reply, Pencil, Link2, X, AtSign, ListTree, History, Sparkles,
 } from 'lucide-react';
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
@@ -421,6 +422,7 @@ function DetailsTab({ detail, team, refresh }: { detail: any; team: any[]; refre
 function SubtasksTab({ detail, refresh, openTask, name }: { detail: any; refresh: () => void; openTask: (id: string) => void; name: (id: string | null) => string }) {
   const [title, setTitle] = useState('');
   const [busy, setBusy] = useState(false);
+  const [breaking, setBreaking] = useState(false);
   const canAdd = detail.permissions.canContribute && detail.project.status !== 'complete';
   const add = async () => {
     if (!title.trim()) return;
@@ -459,6 +461,12 @@ function SubtasksTab({ detail, refresh, openTask, name }: { detail: any; refresh
           <Button onClick={add} disabled={busy || !title.trim()}>Add</Button>
         </div>
       )}
+      {canAdd && !breaking && (
+        <Button type="button" variant="outline" size="sm" onClick={() => setBreaking(true)}>
+          <Sparkles className="h-4 w-4 mr-1 text-blue-600" />Break Down with AI
+        </Button>
+      )}
+      {canAdd && breaking && <AiBreakdownPanel taskId={detail.task.id} onCreated={refresh} onClose={() => setBreaking(false)} />}
     </div>
   );
 }

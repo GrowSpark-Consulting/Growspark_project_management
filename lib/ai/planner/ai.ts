@@ -2,7 +2,8 @@
  * One planner call to Groq that must come back as JSON of a known shape. JSON mode is requested; the reply is
  * parsed and checked with zod; an unusable reply gets one repair attempt with the exact problem. When Groq's
  * per-minute limit is reached (429) the call waits (at most 60 s, a few times) instead of failing, since the plan is
- * generated in the background. Every call is counted in ai_usage (kind 'planner') for the AI Usage page.
+ * generated in the background. Every call is counted in ai_usage (kind 'planner', or the caller's kind, such as
+ * 'breakdown') for the AI Usage page.
  */
 import type { ZodType } from 'zod';
 import { groqChat, ProviderError, type ChatResult } from '../groq';
@@ -27,6 +28,8 @@ export interface CallContext {
   userId: string;
   /** Called before each wait for AI capacity (saves progress, so the plan is not mistaken for a stopped one). */
   onWait?: (message: string) => Promise<void>;
+  /** The ai_usage type the calls are counted under (default 'planner'; task breakdowns use 'breakdown'). */
+  kind?: 'planner' | 'breakdown';
 }
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -46,7 +49,7 @@ export function parseJsonObject(content: string): unknown {
 
 async function recordUsage(cc: CallContext, model: string, result: ChatResult | null, latencyMs: number, status: string) {
   await cc.admin.from('ai_usage').insert({
-    user_id: cc.userId, kind: 'planner', provider: 'groq', model,
+    user_id: cc.userId, kind: cc.kind || 'planner', provider: 'groq', model,
     input_tokens: result?.inputTokens || 0, output_tokens: result?.outputTokens || 0, latency_ms: latencyMs, status,
   }).then(() => undefined, () => undefined);
 }
