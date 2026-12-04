@@ -3,6 +3,7 @@ import { normalizeSkill, suggestPeople, roleFit, skillVocabulary } from '@/lib/a
 import { cleanDependencies, workOrder, schedule, addWorkingDays, workingDaysBetween, firstWorkingDay } from '@/lib/ai/planner/schedule';
 import { buildPlan, rescheduleTasks, assessPlan } from '@/lib/ai/planner/draft';
 import { applyEdits, editTaskSchema, PlanEditError } from '@/lib/ai/planner/edit';
+import { taskDescription } from '@/lib/ai/planner/create';
 import { aiTasksSchema, normalizeDraft, mergeRequirements, requirementsSchema } from '@/lib/ai/planner/schema';
 import type { DraftTask, PlanTask, TeamMember } from '@/lib/ai/planner/types';
 
@@ -212,5 +213,22 @@ describe('the manager\'s edits', () => {
     const team = [member('ana')];
     const w = assessPlan([base('t1', { assignee_ids: ['ana'], start_date: '2026-12-07', due_date: '2027-01-15' })], team, { start_date: '2026-12-07', deadline: '2026-12-31' });
     expect(w.find((x) => x.code === 'deadline_overrun')?.message).toMatch(/2027-01-15, 11 working days after the deadline/);
+  });
+});
+
+describe('approval', () => {
+  const planned = (key: string, over: Partial<PlanTask> = {}): PlanTask => ({
+    ...task(key), assignee_ids: [], suggested: { user_id: null, match: 'none', reason: '' }, start_date: '2026-12-07', due_date: '2026-12-08', created_task_id: null, ...over,
+  });
+  it('writes acceptance criteria and the deliverable into the task description', () => {
+    const d = taskDescription(planned('t1', { description: 'Build the form.', acceptance_criteria: ['Saves an item', 'Shows errors'], deliverable: 'Item form' }));
+    expect(d).toBe('Build the form.\n\nAcceptance criteria:\n- Saves an item\n- Shows errors\n\nDeliverable: Item form');
+    expect(taskDescription(planned('t2', { description: 'Only this.' }))).toBe('Only this.');
+  });
+  it('keeps tasks that were already created exactly as they are, and refuses removing them', () => {
+    const created = planned('t1', { title: 'Made', created_task_id: '44444444-4444-4444-8444-444444444444' });
+    const out = applyEdits([created, planned('t2')], [editTaskSchema.parse({ ...created, title: 'Renamed' }), editTaskSchema.parse(planned('t2'))], new Set(), '2026-12-07');
+    expect(out[0]).toEqual(created);
+    expect(() => applyEdits([created, planned('t2')], [editTaskSchema.parse(planned('t2'))], new Set(), '2026-12-07')).toThrow(/already been created/);
   });
 });

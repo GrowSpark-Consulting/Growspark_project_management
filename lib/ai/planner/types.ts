@@ -50,6 +50,8 @@ export interface PlanTask extends DraftTask {
   due_date: string | null;
   /** Set once the task exists (approval); a resumed approval skips it. */
   created_task_id: string | null;
+  /** Set just before the task is created: if the run stops right after, the next one finds the task instead of making a second. */
+  creating?: { since: string; title: string };
 }
 
 export interface PlanWarning {

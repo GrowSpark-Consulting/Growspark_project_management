@@ -70,6 +70,7 @@ export function TaskEditor({ task, tasks, team, busy, onChange, onDelete, onRege
     <div data-task-key={task.key} className="rounded-lg border bg-white p-3 sm:p-4 space-y-3">
       <div className="flex flex-wrap items-start gap-2">
         <span className="mt-2 rounded bg-gray-100 px-1.5 py-0.5 text-xs font-mono text-gray-600">{task.key}</span>
+        {task.created_task_id && <span className="mt-2 rounded bg-green-100 px-1.5 py-0.5 text-xs font-medium text-green-800">Created</span>}
         <div className="min-w-0 flex-1 basis-60">
           <Input name="title" aria-label={`Title of ${task.key}`} value={title} maxLength={80} disabled={busy}
             onChange={(e) => setTitle(e.target.value)}

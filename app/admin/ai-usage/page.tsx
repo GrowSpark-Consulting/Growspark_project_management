@@ -49,11 +49,12 @@ export default function AiUsagePage() {
 
       {d && (
         <>
-          <div className="grid grid-cols-2 gap-3 lg:grid-cols-4" data-testid="ai-usage-stats">
+          <div className="grid grid-cols-2 gap-3 lg:grid-cols-5" data-testid="ai-usage-stats">
             <Stat label="AI answers today" value={`${d.today.model_answers} / ${d.today.org_model_limit}`} note="Organisation daily cap" />
             <Stat label={`AI answers (${d.days} days)`} value={String(d.totals.model || 0)} note={d.avg_model_latency_ms ? `About ${(d.avg_model_latency_ms / 1000).toFixed(1)} s each` : undefined} />
             <Stat label={`Database answers (${d.days} days)`} value={String(d.totals.direct || 0)} note={`${d.totals.cached || 0} from the 2-minute cache`} />
             <Stat label={`Tokens (${d.days} days)`} value={((d.totals.input_tokens || 0) + (d.totals.output_tokens || 0)).toLocaleString()} note={`${d.totals.provider_errors || 0} AI service errors`} />
+            <Stat label={`AI planner calls (${d.days} days)`} value={String(d.totals.planner || 0)} note="Reading documents, drafting and rewriting tasks" />
           </div>
 
           <div className="overflow-x-auto rounded-lg border bg-white">
@@ -98,12 +99,13 @@ export default function AiUsagePage() {
               <ul className="space-y-1 text-gray-700">
                 <li>AI answers per day: {d.limits.model_per_manager} per manager, {d.limits.model_per_superadmin} per super admin, {d.limits.model_per_org} for the organisation</li>
                 <li>Database answers per user per day: {d.limits.direct_per_user}</li>
+                {d.limits.planner_per_user != null && <li>AI plans started per day: {d.limits.planner_per_user} per person, {d.limits.planner_per_org} for the organisation</li>}
                 <li>Model: {d.provider.model} on Groq{d.provider.configured ? '' : ' (no key set: AI answers are off)'}</li>
                 {d.provider.reported ? (
                   <li>Groq reported {d.provider.reported.requestsLeft ?? '?'} of {d.provider.reported.requestsPerDay ?? '?'} requests left today and {d.provider.reported.tokensPerMinute ?? '?'} tokens per minute (at {new Date(d.provider.reported.updatedAt).toLocaleTimeString()})</li>
                 ) : <li>Groq has not reported its limits since the server started.</li>}
               </ul>
-              <p className="mt-2 text-xs text-gray-500">Change the limits on Render: AI_MODEL_DAILY_LIMIT_MANAGER, AI_MODEL_DAILY_LIMIT_SUPERADMIN, AI_ORG_MODEL_DAILY_LIMIT, AI_DIRECT_DAILY_LIMIT.</p>
+              <p className="mt-2 text-xs text-gray-500">Change the limits on Render: AI_MODEL_DAILY_LIMIT_MANAGER, AI_MODEL_DAILY_LIMIT_SUPERADMIN, AI_ORG_MODEL_DAILY_LIMIT, AI_DIRECT_DAILY_LIMIT, AI_PLANNER_DAILY_LIMIT_USER, AI_PLANNER_DAILY_LIMIT_ORG.</p>
             </div>
           </div>
         </>

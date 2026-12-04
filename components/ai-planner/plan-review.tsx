@@ -33,7 +33,7 @@ export function PlanReview({ plan, onSaved, onReload, approveSlot }: {
   plan: any;
   onSaved: (plan: any) => void;
   onReload: () => Promise<void> | void;
-  approveSlot?: (state: { tasks: PlanTask[]; saving: boolean; flush: () => Promise<boolean> }) => ReactNode;
+  approveSlot?: (state: { tasks: PlanTask[]; warnings: PlanWarning[]; saving: boolean; flush: () => Promise<boolean>; updatedAt: () => string }) => ReactNode;
 }) {
   const [tasks, setTasks] = useState<PlanTask[]>(plan.tasks || []);
   const [warnings, setWarnings] = useState<PlanWarning[]>(plan.warnings || []);
@@ -230,15 +230,15 @@ export function PlanReview({ plan, onSaved, onReload, approveSlot }: {
             {group.name} <span className="text-sm font-normal text-gray-500">· {group.tasks.length} {group.tasks.length === 1 ? 'task' : 'tasks'}, {Math.round(group.tasks.reduce((s, t) => s + t.estimated_hours, 0))} h</span>
           </h2>
           {group.tasks.map((t) => (
-            <TaskEditor key={t.key} task={t} tasks={tasks} team={team} busy={busy || (tasks.length === 1 && false)}
+            <TaskEditor key={t.key} task={t} tasks={tasks} team={team} busy={busy || !!t.created_task_id}
               onChange={(next) => update(tasks.map((x) => (x.key === t.key ? next : x)))}
-              onDelete={() => { if (tasks.length > 1) remove(t.key); else toast.error('A plan needs at least one task'); }}
+              onDelete={() => { if (t.created_task_id) toast.error('This task has already been created'); else if (tasks.length > 1) remove(t.key); else toast.error('A plan needs at least one task'); }}
               onRegenerate={(note) => regenerate(t.key, note)} />
           ))}
         </section>
       ))}
 
-      {approveSlot?.({ tasks, saving: status === 'saving' || status === 'pending', flush })}
+      {approveSlot?.({ tasks, warnings, saving: status === 'saving' || status === 'pending', flush, updatedAt: () => updatedAt.current })}
     </div>
   );
 }

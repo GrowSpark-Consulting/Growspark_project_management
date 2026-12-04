@@ -35,6 +35,9 @@ export const PLANNER = {
   staleMs: () => num('AI_PLANNER_STALE_MS', 3 * 60 * 1000),
   /** Regenerating single tasks: at most this many per plan (AI_PLANNER_REGENERATE_LIMIT). */
   regenerateLimit: () => num('AI_PLANNER_REGENERATE_LIMIT', 20),
+  /** Approval: tasks created per request (AI_PLANNER_CREATE_BATCH) and time per request; the page asks again until all exist. */
+  createBatch: () => num('AI_PLANNER_CREATE_BATCH', 40),
+  createBudgetMs: () => num('AI_PLANNER_CREATE_BUDGET_MS', 20_000),
   /** Waiting for AI capacity (429): at most this many waits per call, each at most 60 s. */
   capacityRetries: 3,
 };

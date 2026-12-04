@@ -87,6 +87,9 @@ export function publicPlan(plan: any, project?: { id: string; name: string } | n
     inputs: plan.inputs,
     source: { file_name: plan.source?.file_name, pages: plan.source?.pages, chars: plan.source?.chars },
     progress,
+    // Approval: tasks created so far, of all
+    creation: { created: ((plan.tasks || []) as any[]).filter((t) => t?.created_task_id).length, total: ((plan.tasks || []) as any[]).length },
+    approved_by: plan.approved_by || null,
     created_by: plan.created_by,
     created_at: plan.created_at,
     updated_at: plan.updated_at,

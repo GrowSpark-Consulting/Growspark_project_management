@@ -52,8 +52,12 @@ export function applyEdits(current: PlanTask[], edited: EditTask[], allowed: Set
     seen.add(t.key);
   }
   const before = new Map(current.map((t) => [t.key, t]));
+  // Tasks already created (an approval that stopped part-way) stay exactly as they are
+  const gone = current.filter((t) => t.created_task_id && !seen.has(t.key));
+  if (gone.length) throw new PlanEditError(`"${gone[0].title}" has already been created as a task, so it stays in the plan`);
   const latest = new Date(Date.parse(`${planStart}T00:00:00Z`) + 3 * 365 * 864e5).toISOString().slice(0, 10);
   const tasks: PlanTask[] = edited.map((t) => {
+    if (before.get(t.key)?.created_task_id) return before.get(t.key)!;
     const outside = t.assignee_ids.filter((id) => !allowed.has(id));
     if (outside.length) throw new PlanEditError(`"${t.title}": ${outside.length === 1 ? 'one person is' : 'some people are'} not in this plan's team, or can no longer be assigned by you`);
     for (const d of [t.start_date, t.due_date]) {
@@ -68,7 +72,8 @@ export function applyEdits(current: PlanTask[], edited: EditTask[], allowed: Set
       assignee_ids: [...new Set(t.assignee_ids)], start_date: t.start_date, due_date: t.due_date,
       // Kept from the server, never taken from the browser
       suggested: old?.suggested ?? { user_id: null, match: 'none', reason: 'Added by hand' },
-      created_task_id: old?.created_task_id ?? null,
+      created_task_id: null,
+      ...(old?.creating ? { creating: old.creating } : {}),
     };
   });
   const { tasks: clean, cycles } = cleanDependencies(tasks);

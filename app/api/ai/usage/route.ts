@@ -1,9 +1,10 @@
 import { api, ok, HttpError, today, addDays } from '@/lib/api/context'
 import { LIMITS } from '@/lib/ai/orchestrator'
 import { providerLimits, aiModel, aiConfigured } from '@/lib/ai/groq'
+import { PLANNER } from '@/lib/ai/planner/config'
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
-// GET /api/ai/usage?days=7: the assistant's usage for super admins: questions per day by kind, tokens, AI service
+// GET /api/ai/usage?days=7: the AI assistant's and AI planner's usage for super admins: questions per day by kind, tokens, AI service
 // errors, cache hits, the busiest users, the configured limits and what Groq last reported about its own limits.
 export const GET = api(async (request, ctx) => {
   if (!ctx.isSuperadmin) throw new HttpError(403, 'Super admins only')
@@ -18,7 +19,7 @@ export const GET = api(async (request, ctx) => {
   const perDay = new Map<string, any>()
   for (let i = 0; i < days; i++) {
     const d = addDays(since, i)
-    perDay.set(d, { date: d, direct: 0, model: 0, unavailable: 0, refused: 0, cached: 0, input_tokens: 0, output_tokens: 0, provider_errors: 0 })
+    perDay.set(d, { date: d, direct: 0, model: 0, unavailable: 0, refused: 0, planner: 0, cached: 0, input_tokens: 0, output_tokens: 0, provider_errors: 0 })
   }
   const users = new Map<string, { model: number; direct: number; tokens: number }>()
   let latencySum = 0
@@ -44,7 +45,7 @@ export const GET = api(async (request, ctx) => {
   const name = new Map(((profiles || []) as any[]).map((p) => [p.id, p.name]))
   const list = [...perDay.values()]
   const totals: Record<string, number> = {}
-  for (const d of list) for (const k of ['direct', 'model', 'unavailable', 'refused', 'cached', 'input_tokens', 'output_tokens', 'provider_errors']) totals[k] = (totals[k] || 0) + d[k]
+  for (const d of list) for (const k of ['direct', 'model', 'unavailable', 'refused', 'planner', 'cached', 'input_tokens', 'output_tokens', 'provider_errors']) totals[k] = (totals[k] || 0) + d[k]
 
   return ok({
     days, since, to: t,
@@ -57,6 +58,7 @@ export const GET = api(async (request, ctx) => {
       model_per_manager: LIMITS.modelPerUserManager(), model_per_superadmin: LIMITS.modelPerUserSuperadmin(),
       direct_per_user: LIMITS.directPerUser(), model_per_org: LIMITS.modelPerOrg(),
       tool_rounds: LIMITS.toolRounds(), output_tokens: LIMITS.outputTokens(),
+      planner_per_user: PLANNER.dailyPerUser(), planner_per_org: PLANNER.dailyPerOrg(),
     },
     provider: {
       name: 'groq', model: aiModel(), configured: aiConfigured(),

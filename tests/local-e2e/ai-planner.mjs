@@ -19,6 +19,12 @@
 // (note sent, no names; place, people and dates kept; busy AI explained), the planner's project and team lists, and the
 // whole flow in a real browser: manager-only page, "Plan with AI" on the project, the form with skills and the
 // missing-skills note, generating, editing, recalculating, regenerating, deleting, and the page at phone width.
+// Phase 5 (approve & create): refused while dates are missing or a task starts early, for employees, other managers,
+// out-of-date pages, people who can no longer be assigned or are inactive; created through the normal task code in
+// several requests (AI_PLANNER_CREATE_BATCH) with the planned people, dates, hours, description and dependencies;
+// one notice per person; never twice (second approval, two windows at once, a run cut off right after creating a
+// task); a creation that stops part-way goes back to review with the created tasks kept and read-only, then finishes;
+// discarding; and approving in the browser, after which the employee sees the task in My Tasks.
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
@@ -315,6 +321,7 @@ async function phase2(ids) {
 
   await phase3(ids, done, spec);
   await phase4(ids, first.plan.id, spec);
+  await phase5(ids, first.plan.id);
   await phase4Browser(ids);
 
   report.start('Long documents, repair, failure, capacity');
@@ -667,9 +674,22 @@ async function phase4Browser(ids) {
       const gone = await until(async () => !by(await planApi(planId), 't6').key);
       report.record('B-delete', !!gone && (await page.locator('[data-task-key="t6"]').count()) === 0, 'deleting a task removes it and is saved');
     });
-    await step('B-approve-later', async () => {
-      const btn = page.getByRole('button', { name: /Approve & create/ });
-      report.record('B-approve-later', (await btn.count()) === 1 && (await btn.isDisabled()), 'Approve & create is shown but not available yet (Phase 5)');
+    await step('B-approve', async () => {
+      await page.getByRole('button', { name: /Approve & create \d+ tasks/ }).click();
+      const dialog = page.getByRole('dialog');
+      await dialog.waitFor({ timeout: 10000 });
+      const listsPeople = (await dialog.getByText(PERSONAS.emp1.name).count()) > 0;
+      await dialog.getByRole('button', { name: 'Create tasks' }).click();
+      const done = await seenText(page, 'tasks created in', 60000);
+      const p = await planApi(planId);
+      report.record('B-approve', listsPeople && done && p?.status === 'created' && (p.tasks || []).every((t) => t.created_task_id),
+        `the confirmation lists who gets what; the tasks are created (${p?.creation?.created} of ${p?.creation?.total}) and the plan shows them`);
+      const mine = (p?.tasks || []).find((t) => (t.assignee_ids || []).includes(ids.emp1));
+      if (mine) {
+        const emp = await pageAs('emp1');
+        await open(emp, '/tasks');
+        report.record('B-my-tasks', await seenText(emp, mine.title, 30000), `the employee sees "${mine.title}" in My Tasks`);
+      }
     });
     await step('B-phone', async () => {
       const phone = await pageAs('pm', { width: 390, height: 844 });
@@ -686,9 +706,156 @@ async function phase4Browser(ids) {
 }
 const by = (p, key) => (p?.tasks || []).find((t) => t.key === key) || {};
 
+// ==================================================================== Phase 5: approve & create (API)
+async function phase5(ids, planId) {
+  report.start('Approve & create');
+  const url = `/api/ai/planner/plans/${planId}`;
+  const get = async (id = planId) => payload(await api('pm', 'GET', `/api/ai/planner/plans/${id}`));
+  const approve = (who, id, body = {}) => api(who, 'POST', `/api/ai/planner/plans/${id}/approve`, body);
+  const finish = async (id) => { let r; for (let i = 0; i < 20; i++) { r = await approve('pm', id); if (r.status !== 202) break; } return r; };
+  let plan = await get();
+  if (!plan?.tasks?.length) { report.record('P5-setup', false, 'no plan'); return; }
+  const startedAt = new Date().toISOString();
+
+  const blocked = await approve('pm', planId, { updated_at: plan.updated_at });
+  report.record('P5-blocked', blocked.status === 400 && /starts? before a task/.test(blocked.body?.error || '') && (await get())?.status === 'ready', `${blocked.status}: ${blocked.body?.error}`);
+  plan = payload(await api('pm', 'PATCH', url, { tasks: plan.tasks.map(pick), updated_at: plan.updated_at, recalculate: true })) || plan;
+
+  report.status('P5-employee', await approve('emp1', planId, { updated_at: plan.updated_at }), 403, 'an employee cannot approve');
+  report.status('P5-other-manager', await approve('pm2', planId, { updated_at: plan.updated_at }), 404, "another manager cannot approve it");
+  report.status('P5-stale', await approve('pm', planId, { updated_at: '2020-01-01T00:00:00+00:00' }), 409, 'an out-of-date page cannot approve');
+
+  await step('P5-not-assignable', async () => {
+    const saved = plan.tasks;
+    await admin.from('ai_project_plans').update({ tasks: saved.map((t, i) => (i === 0 ? { ...t, assignee_ids: [ids.superadmin] } : t)) }).eq('id', planId);
+    const fresh = await get();
+    const r = await approve('pm', planId, { updated_at: fresh.updated_at });
+    await admin.from('ai_project_plans').update({ tasks: saved }).eq('id', planId);
+    report.record('P5-not-assignable', r.status === 400 && /can no longer be assigned/.test(r.body?.error || '') && !(await get()).tasks.some((t) => t.created_task_id), `${r.status}: ${r.body?.error} (nothing created)`);
+  });
+  await step('P5-inactive', async () => {
+    const someoneOnIt = plan.tasks.some((t) => t.assignee_ids.includes(ids.emp2));
+    if (!someoneOnIt) { report.record('P5-inactive', true, 'skipped: nobody inactive to test'); return; }
+    await admin.from('user_profiles').update({ is_active: false }).eq('id', ids.emp2);
+    try {
+      const fresh = await get();
+      const r = await approve('pm', planId, { updated_at: fresh.updated_at });
+      report.record('P5-inactive', r.status === 400 && /no longer active/.test(r.body?.error || ''), `${r.status}: ${r.body?.error}`);
+    } finally {
+      await admin.from('user_profiles').update({ is_active: true }).eq('id', ids.emp2);
+    }
+  });
+
+  plan = await get();
+  const first = await approve('pm', planId, { updated_at: plan.updated_at });
+  const p1 = payload(first);
+  report.record('P5-in-parts', first.status === 202 && p1?.status === 'creating' && p1?.creation?.created === 3, `first request: ${first.status}, ${p1?.creation?.created} of ${p1?.creation?.total} created`);
+  report.status('P5-edit-while-creating', await api('pm', 'PATCH', url, { tasks: plan.tasks.map(pick), updated_at: plan.updated_at }), 409, 'the plan cannot be edited while its tasks are created');
+  const both = await Promise.all([approve('pm', planId), approve('pm', planId)]);
+  report.record('P5-two-windows', both.some((r) => r.status === 409) || both.every((r) => [200, 202].includes(r.status)), `two windows at once: ${both.map((r) => r.status).join(', ')}`);
+  const last = await finish(planId);
+  const done = last?.status === 200 ? payload(last) : await get();
+  report.record('P5-created', done?.status === 'created' && done.tasks.every((t) => t.created_task_id), `${done?.status}: ${done?.creation?.created} of ${done?.creation?.total}`);
+
+  await step('P5-tasks', async () => {
+    const createdIds = done.tasks.map((t) => t.created_task_id);
+    const { data: rows } = await admin.from('tasks').select('id, name, description, priority, status, start_date, due_date, estimated_hours, created_by, project_id').in('id', createdIds);
+    const byId = new Map((rows || []).map((r) => [r.id, r]));
+    const same = done.tasks.every((t) => {
+      const r = byId.get(t.created_task_id);
+      return r && r.name === t.title && r.priority === t.priority && r.status === 'todo' && String(r.start_date).slice(0, 10) === t.start_date && String(r.due_date).slice(0, 10) === t.due_date
+        && Number(r.estimated_hours) === t.estimated_hours && r.created_by === ids.pm && r.project_id === IDS.website && (!t.acceptance_criteria.length || r.description.includes('Acceptance criteria:'));
+    });
+    report.record('P5-tasks', (rows || []).length === done.tasks.length && same, `${(rows || []).length} tasks with the planned title, priority, dates, hours and description`);
+    const { data: links } = await admin.from('task_assignees').select('task_id, user_id').in('task_id', createdIds);
+    const people = done.tasks.every((t) => JSON.stringify((links || []).filter((l) => l.task_id === t.created_task_id).map((l) => l.user_id).sort()) === JSON.stringify([...t.assignee_ids].sort()));
+    report.record('P5-people', people, 'each task has exactly the planned people');
+    const idOf = new Map(done.tasks.map((t) => [t.key, t.created_task_id]));
+    const want = done.tasks.flatMap((t) => t.depends_on.map((d) => `${idOf.get(t.key)}>${idOf.get(d)}`)).sort();
+    const { data: deps } = await admin.from('task_dependencies').select('task_id, depends_on_task_id').in('task_id', createdIds);
+    const got = (deps || []).map((d) => `${d.task_id}>${d.depends_on_task_id}`).sort();
+    report.record('P5-dependencies', JSON.stringify(got) === JSON.stringify(want), `${got.length} dependencies, as planned`);
+    const { data: twice } = await admin.from('tasks').select('id').eq('project_id', IDS.website).in('name', done.tasks.map((t) => t.title)).gte('created_at', startedAt);
+    report.record('P5-no-duplicates', (twice || []).length === done.tasks.length, `${(twice || []).length} tasks for ${done.tasks.length} planned (none twice)`);
+  });
+  await step('P5-one-notice', async () => {
+    const { data: notes } = await admin.from('notifications').select('id, message, dedupe_key').eq('user_id', ids.emp1).gte('created_at', startedAt);
+    const summary = (notes || []).filter((n) => n.dedupe_key === `ai-plan:${planId}`);
+    const perTask = (notes || []).filter((n) => !n.dedupe_key && done.tasks.some((t) => (n.message || '').includes(`"${t.title}"`)));
+    report.record('P5-one-notice', summary.length === 1 && perTask.length === 0, `${summary.length} summary notice ("${summary[0]?.message}"), ${perTask.length} per-task notices`);
+  });
+  await step('P5-my-tasks', async () => {
+    const list = payload(await api('emp1', 'GET', '/api/me/tasks?view=assigned')) || [];
+    const mine = done.tasks.filter((t) => t.assignee_ids.includes(ids.emp1));
+    report.record('P5-my-tasks', mine.length > 0 && mine.every((t) => list.some((x) => x.id === t.created_task_id)), `the employee's My Tasks has their ${mine.length} new task(s)`);
+  });
+  report.status('P5-twice', await approve('pm', planId, { updated_at: done.updated_at }), 409, 'approving again creates nothing');
+  report.status('P5-edit-created', await api('pm', 'PATCH', url, { tasks: done.tasks.map(pick), updated_at: done.updated_at }), 409, 'an approved plan cannot be edited');
+  report.status('P5-discard-created', await api('pm', 'DELETE', url), 409, 'a plan whose tasks exist cannot be discarded');
+
+  // A plan made directly in the database, to test resuming and stopping
+  const readyPlan = async (titles, over = {}) => {
+    const day = isoDate();
+    const tasks = titles.map((title, i) => ({
+      key: `k${i}`, module: 'Test', title, description: 'Do it.', category: 'other', required_skills: [], priority: 'medium', estimated_hours: 2,
+      depends_on: [], acceptance_criteria: ['Done'], deliverable: 'It', assignee_ids: [ids.emp1], suggested: { user_id: ids.emp1, match: 'workload', reason: 'test' },
+      start_date: day, due_date: day, created_task_id: null, ...(over[i] || {}),
+    }));
+    const { data } = await admin.from('ai_project_plans').insert({
+      project_id: IDS.website, created_by: ids.pm, status: 'ready', stage: 'test', tasks,
+      inputs: { team_ids: [ids.emp1, ids.emp2], start_date: day, deadline: isoDate(new Date(Date.now() + 30 * 864e5)) }, source: { file_name: `direct-${RUN}.pdf` },
+    }).select('*').single();
+    created.plans.push(data.id);
+    return data;
+  };
+
+  report.start('Resuming and stopping part-way');
+  await step('P5-cut-off', async () => {
+    const titles = [`Cut task A ${RUN}`, `Cut task B ${RUN}`];
+    const p = await readyPlan(titles);
+    // The run stopped right after creating task A, before noting its id
+    const madeId = (await api('pm', 'POST', '/api/tasks', { name: titles[0], project_id: IDS.website, assignee_ids: [ids.emp1], description: 'x' })).body?.task?.id;
+    const tasks = p.tasks.map((t, i) => (i === 0 ? { ...t, creating: { since: new Date(Date.now() - 60000).toISOString(), title: titles[0] } } : t));
+    await admin.from('ai_project_plans').update({ status: 'creating', approved_by: ids.pm, tasks }).eq('id', p.id);
+    const r = await finish(p.id);
+    const after = r?.status === 200 ? payload(r) : await get(p.id);
+    const { data: rows } = await admin.from('tasks').select('id').eq('project_id', IDS.website).eq('name', titles[0]);
+    report.record('P5-cut-off', after?.status === 'created' && (rows || []).length === 1 && after.tasks[0].created_task_id === madeId, `the task made before the stop is used, not made again (${(rows || []).length} with that name)`);
+  });
+  await step('P5-stopped', async () => {
+    const titles = [`Stop task A ${RUN}`, `Stop task B ${RUN}`, `Stop task C ${RUN}`];
+    const p = await readyPlan(titles, { 1: { priority: 'not-a-priority' } });
+    const r = await approve('pm', p.id, { updated_at: p.updated_at });
+    const back = await get(p.id);
+    report.record('P5-stopped', r.status === 400 && back?.status === 'ready' && /Stop task B/.test(back?.error || '') && !!back.tasks[0].created_task_id && !back.tasks[1].created_task_id,
+      `${r.status}: back to review with "${back?.error}"; task A kept`);
+    const keepA = back.tasks.map(pick).filter((t) => t.key !== 'k0').map((t) => ({ ...t, priority: 'high' }));
+    report.status('P5-created-stays', await api('pm', 'PATCH', `/api/ai/planner/plans/${p.id}`, { tasks: keepA, updated_at: back.updated_at }), 400, 'a created task cannot be removed from the plan');
+    const fix = back.tasks.map(pick); fix[1].priority = 'high'; fix[0].title = 'Renamed after creation';
+    const fixed = payload(await api('pm', 'PATCH', `/api/ai/planner/plans/${p.id}`, { tasks: fix, updated_at: back.updated_at }));
+    report.record('P5-created-read-only', fixed?.tasks?.[0]?.title === titles[0], 'edits to an already-created task are ignored');
+    const r2 = await approve('pm', p.id, { updated_at: fixed.updated_at });
+    const end = r2?.status === 200 ? payload(r2) : await get(p.id);
+    const { data: rows } = await admin.from('tasks').select('id, name').eq('project_id', IDS.website).in('name', titles);
+    report.record('P5-finished', end?.status === 'created' && (rows || []).length === 3, `approving again creates the rest (${(rows || []).length} tasks, A once)`);
+  });
+  await step('P5-discard', async () => {
+    const p = await readyPlan([`Discard me ${RUN}`]);
+    const r = await api('pm', 'DELETE', `/api/ai/planner/plans/${p.id}`);
+    const list = payload(await api('pm', 'GET', '/api/ai/planner/plans')) || [];
+    report.record('P5-discard', r.status === 200 && (list.find((x) => x.id === p.id)?.status === 'discarded'), 'a plan with nothing created can be discarded');
+    report.status('P5-discard-other', await api('pm2', 'DELETE', `/api/ai/planner/plans/${p.id}`), 404);
+  });
+}
+
 async function cleanup() {
   fake.close();
+  await admin.from('user_profiles').update({ is_active: true }).eq('id', S.ids?.emp2 || '00000000-0000-4000-8000-000000000000');
   for (const p of S.skillsBefore || []) await admin.from('user_profiles').update({ skills: p.skills || [] }).eq('id', p.id);
+  // Tasks created from this run's plans
+  const { data: mine } = await admin.from('ai_project_plans').select('tasks').in('id', created.plans.length ? created.plans : ['00000000-0000-4000-8000-000000000000']);
+  const madeIds = (mine || []).flatMap((p) => (p.tasks || []).map((t) => t.created_task_id)).filter(Boolean);
+  if (madeIds.length) await admin.from('tasks').delete().in('id', madeIds);
   if (created.plans.length) await admin.from('ai_project_plans').delete().in('id', created.plans);
   if (created.tasks.length) await admin.from('tasks').delete().in('id', created.tasks);
   await admin.from('tasks').delete().like('name', `%${RUN}`);

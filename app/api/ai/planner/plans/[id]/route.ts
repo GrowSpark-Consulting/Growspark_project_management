@@ -1,4 +1,5 @@
 import { api, ok, HttpError, readJson, requireProject } from '@/lib/api/context';
+
 import { requirePlanner, loadPlanFor, fullPlan, planTeam, planDates, allowedAssignees, saveIfUnchanged, assertEditable } from '@/lib/ai/planner/plans';
 import { resumeIfStale } from '@/lib/ai/planner/job';
 import { editPlanSchema, applyEdits, PlanEditError } from '@/lib/ai/planner/edit';
@@ -38,4 +39,21 @@ export const PATCH = api<{ id: string }>(async (request, ctx, params) => {
   const carried = ((plan.warnings || []) as PlanWarning[]).filter((w) => (DRAFT_WARNING_CODES as readonly string[]).includes(w.code));
   const saved = await saveIfUnchanged(ctx.admin, plan, { tasks: result.tasks, warnings: [...carried, ...result.warnings] });
   return ok(await fullPlan(ctx, saved, access.project));
+});
+
+// DELETE /api/ai/planner/plans/[id]: discards a plan that has no tasks created yet (it stays listed nowhere; a plan
+// being generated stops). Tasks already created are never deleted by the planner.
+export const DELETE = api<{ id: string }>(async (_request, ctx, params) => {
+  requirePlanner(ctx);
+  const plan = await loadPlanFor(ctx, params.id);
+  const createdAny = ((plan.tasks || []) as PlanTask[]).some((t) => t.created_task_id);
+  if (plan.status === 'creating' || plan.status === 'created' || createdAny) {
+    throw new HttpError(409, 'Tasks from this plan have been created, so it cannot be discarded. Change or delete the tasks in the project instead.');
+  }
+  const { data, error } = await ctx.admin.from('ai_project_plans')
+    .update({ status: 'discarded', stage: 'Discarded', analysis: plan.analysis?.requirements ? { requirements: plan.analysis.requirements } : {} })
+    .eq('id', plan.id).in('status', ['generating', 'ready', 'failed']).select('id');
+  if (error) throw error;
+  if (!data?.length) throw new HttpError(409, 'This plan was changed meanwhile. Reload it.');
+  return ok({ id: plan.id, status: 'discarded' });
 });
